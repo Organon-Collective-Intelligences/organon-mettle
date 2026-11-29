@@ -1,0 +1,17 @@
+{
+  "name": "@organon/runtime-client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@organon/experience-contracts": "workspace:*",
+    "@organon/account-contracts": "workspace:*"
+  },
+  "license": "AGPL-3.0-only"
+}

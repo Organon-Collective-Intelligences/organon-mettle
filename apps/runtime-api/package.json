@@ -1,0 +1,41 @@
+{
+  "name": "@organon/mettle-api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --env-file-if-exists=../../infra/accounts/.env.local --env-file-if-exists=../../infra/learning/.env.local --env-file-if-exists=../../infra/learning/secrets/.env.local --watch src/server.ts",
+    "start": "node --env-file-if-exists=../../infra/accounts/.env.local --env-file-if-exists=../../infra/learning/.env.local --env-file-if-exists=../../infra/learning/secrets/.env.local src/server.ts",
+    "migrate": "node --env-file-if-exists=../../infra/accounts/.env.local src/migrate.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build": "tsc --noEmit -p tsconfig.json",
+    "learning:migrate": "node --env-file-if-exists=../../infra/accounts/.env.local src/learning/migrate.ts",
+    "providers:migrate": "node --env-file-if-exists=../../infra/accounts/.env.local src/providers/migrate.ts",
+    "connections:migrate": "node --env-file-if-exists=../../infra/accounts/.env.local src/connections/migrate.ts"
+  },
+  "dependencies": {
+    "@fastify/cookie": "11.1.5",
+    "@fastify/rate-limit": "11.2.2",
+    "@langchain/langgraph": "1.7.5",
+    "@organon/account-contracts": "workspace:*",
+    "@organon/experience-contracts": "workspace:*",
+    "fastify": "5.12.8",
+    "nodemailer": "10.6.0",
+    "openid-client": "6.9.0",
+    "pg": "8.23.1",
+    "zod": "^4.6.7",
+    "@organon/judgement-soul": "workspace:*",
+    "@organon/experience-composer": "workspace:*",
+    "@organon/runtime": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/nodemailer": "^7.0.0",
+    "@types/pg": "^8.15.0"
+  },
+  "exports": {
+    "./server": "./src/server.ts",
+    "./learning/source": "./src/learning/source.ts",
+    "./learning/runtime": "./src/learning/runtime.ts",
+    "./learning/provider": "./src/learning/provider.ts"
+  }
+}

@@ -1,0 +1,100 @@
+{
+  "schema": "organon.verification/v1",
+  "recordedDate": "2026-11-29",
+  "scope": "Local working tree; automated runs on 28 November and final runtime/HTTPS recheck on 29 November",
+  "revision": null,
+  "hostedCiRun": false,
+  "humanReview": "not performed",
+  "repositories": {
+    "organon-mettle": {
+      "checks": [
+        {
+          "command": "pnpm typecheck",
+          "result": "passed"
+        },
+        {
+          "command": "pnpm test",
+          "result": "passed",
+          "passed": 41,
+          "skipped": 18,
+          "note": "Database tests are skipped by default and executed explicitly below."
+        },
+        {
+          "command": "pnpm test:integration",
+          "result": "passed",
+          "passed": 18,
+          "skipped": 0,
+          "mode": "Actual PostgreSQL and API, synthetic actors"
+        },
+        {
+          "command": "pnpm test:https",
+          "result": "passed",
+          "passed": 2,
+          "mode": "Actual generated CA and hostname verification; local proxy and origin allowlist tests"
+        }
+      ]
+    },
+    "organon-platform": {
+      "checks": [
+        {
+          "command": "pnpm test:unit",
+          "result": "passed",
+          "passed": 61
+        },
+        {
+          "command": "pnpm typecheck && pnpm build",
+          "result": "passed",
+          "applications": 4
+        },
+        {
+          "command": "pnpm test:e2e:all",
+          "result": "passed",
+          "passed": 89,
+          "skipped": 3,
+          "mode": "Browser app journeys with explicit account/source/provider fixtures",
+          "skipReasons": [
+            "Qualification/assessor-feedback story TODO, desktop and phone",
+            "Existing phone drag/drop skip"
+          ]
+        },
+        {
+          "command": "pnpm test:e2e:accounts",
+          "result": "passed",
+          "passed": 4,
+          "mode": "Actual local Keycloak, mandatory 2FA, Mailpit, API and PostgreSQL; synthetic accounts"
+        },
+        {
+          "command": "HTTPS Playwright Soul follows journey",
+          "result": "passed",
+          "passed": 1,
+          "mode": "Actual local HTTPS/identity/API/database; secure cookie assertions; isolated test certificate exception",
+          "recheckedDate": "2026-11-29"
+        },
+        {
+          "command": "pnpm export:schemas",
+          "result": "passed"
+        }
+      ]
+    },
+    "organon-be": {
+      "checks": [
+        {
+          "command": "npm test",
+          "result": "passed",
+          "passed": 3,
+          "mode": "Injected network and isolated temporary private store"
+        },
+        {
+          "command": "npm run build",
+          "result": "passed"
+        },
+        {
+          "command": "npm run lint",
+          "result": "failed",
+          "exitCode": 132,
+          "note": "Native oxlint CPU instruction crash; advertised WASI fallback unavailable. No fallback dependency change retained."
+        }
+      ]
+    }
+  }
+}
