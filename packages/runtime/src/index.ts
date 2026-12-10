@@ -9,12 +9,15 @@ export interface RuntimeContext {
   grants: readonly string[];
   approvedCapabilities?: readonly string[];
   signal?: AbortSignal;
+  timeoutMs?: number;
 }
 export interface CapabilityResult {
   status: "complete" | "unavailable";
   text: string;
   sourceRefs: string[];
   uncertainty: string[];
+  sources?: { title: string; url: string }[];
+  suggestions?: string[];
 }
 export interface Capability {
   name: string;
@@ -80,9 +83,12 @@ export async function executeEnquiry(
     )
   )
     throw new Error("External tracing is disabled for private enquiries.");
+  const deadline = AbortSignal.timeout(
+    Math.min(context.timeoutMs ?? 3000, 60000),
+  );
   const signal = context.signal
-    ? AbortSignal.any([context.signal, AbortSignal.timeout(3000)])
-    : AbortSignal.timeout(3000);
+    ? AbortSignal.any([context.signal, deadline])
+    : deadline;
   const State = Annotation.Root({
     index: Annotation<number>,
     results: Annotation<CapabilityResult[]>,
@@ -92,6 +98,19 @@ export async function executeEnquiry(
     text: z.string().min(1).max(4000),
     sourceRefs: z.array(z.string().min(1).max(160)).max(10),
     uncertainty: z.array(z.string().min(1).max(4000)).max(5),
+    suggestions: z
+      .array(z.string().trim().min(1).max(160))
+      .length(3)
+      .optional(),
+    sources: z
+      .array(
+        z.strictObject({
+          title: z.string().min(1).max(160),
+          url: z.url({ protocol: /^https$/ }).max(2048),
+        }),
+      )
+      .max(5)
+      .optional(),
   });
   const graph = new StateGraph(State)
     .addNode("invoke", async (state) => {

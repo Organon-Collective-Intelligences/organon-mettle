@@ -48,7 +48,7 @@ export function createRuntimeClient(
       headers,
       credentials: "same-origin",
       cache: "no-store",
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(65000),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
     if (!response.ok) throw new RuntimeClientError(response.status);
@@ -61,6 +61,9 @@ export function createRuntimeClient(
       applicationId: SoulSessionView["document"]["applicationId"],
       input: string,
       requestId: string,
+      liveConversation?: true,
+      judgementLoop?: "village-v1" | "ageing-v1",
+      modelRoute?: "default" | "openrouter" | "mistral-eu",
     ) {
       return soulSessionViewSchema.parse(
         await request("/soul/sessions", "POST", {
@@ -68,6 +71,9 @@ export function createRuntimeClient(
           input,
           requestId,
           fictionalOnly: true,
+          ...(liveConversation ? { liveConversation } : {}),
+          ...(judgementLoop ? { judgementLoop } : {}),
+          ...(modelRoute ? { modelRoute } : {}),
         }),
       );
     },

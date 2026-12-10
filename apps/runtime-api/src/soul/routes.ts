@@ -84,6 +84,9 @@ export async function registerSoul(
       input.applicationId,
       input.input,
       input.requestId,
+      input.liveConversation,
+      input.judgementLoop,
+      input.modelRoute,
     );
   });
   app.get(`${prefix}/:id`, async (request) => {

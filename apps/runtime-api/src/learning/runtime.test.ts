@@ -9,6 +9,7 @@ import {
 } from "./source.ts";
 import { executeTurn, checkSession } from "./runtime.ts";
 import { referenceProvider, createModelProvider } from "./provider.ts";
+import { careRolePlaySource } from "./care-role-play.ts";
 import type {
   PracticeSession,
   SourcePackage,
@@ -302,5 +303,104 @@ describe("provider route isolation", () => {
       }),
     ).rejects.toThrow("unavailable");
     expect(fake).toHaveBeenCalledTimes(1);
+  });
+});
+describe("care-worker branching scenarios", () => {
+  const session = { ...makeSession(), variationId: "broken-arm" };
+  const signal = new AbortController().signal;
+
+  it("uses the learner’s response to move the scene forward and debriefs that turn", async () => {
+    const runId = randomUUID();
+    const text = "I will check the care plan with the supervisor.";
+    const next = await executeTurn(
+      session,
+      careRolePlaySource,
+      text,
+      runId,
+      referenceProvider,
+      signal,
+    );
+    expect(next.message.scenarioBranch).toBe("check-plan");
+    expect(next.handoff).toBe(false);
+    const history: PracticeSession = {
+      ...session,
+      turns: 1,
+      messages: [
+        {
+          id: randomUUID(),
+          role: "user",
+          speaker: "learner",
+          text,
+          runId,
+          citation: null,
+          adapted: false,
+        },
+        next.message,
+      ],
+    };
+    const followUp = await executeTurn(
+      history,
+      careRolePlaySource,
+      "I will ask the nurse and come back.",
+      randomUUID(),
+      referenceProvider,
+      signal,
+    );
+    expect(followUp.message.scenarioBranch).toBe("explain-handoff");
+    const debrief = await executeTurn(
+      history,
+      careRolePlaySource,
+      "Finish practice",
+      randomUUID(),
+      referenceProvider,
+      signal,
+      true,
+    );
+    expect(debrief.message.practiceEnd).toBe("finished");
+    expect(debrief.message.text).toContain(text);
+    expect(debrief.message.text).toContain("You paused to check");
+    await expect(
+      executeTurn(
+        { ...history, messages: [...history.messages, debrief.message] },
+        careRolePlaySource,
+        text,
+        randomUUID(),
+        referenceProvider,
+        signal,
+      ),
+    ).rejects.toMatchObject({ code: "PRACTICE_FINISHED" });
+  });
+
+  it("hands off real care requests before invoking the provider and rejects out-of-scene branches", async () => {
+    const select = vi.fn(async () => ({
+      ...(await referenceProvider.select({
+        options: [{ id: "explain-handoff", text: "" }],
+        learnerText: "",
+        scene: "",
+        signal,
+      })),
+      provider: "private",
+    }));
+    const handoff = await executeTurn(
+      session,
+      careRolePlaySource,
+      "Which hoist should I use for my resident?",
+      randomUUID(),
+      { select },
+      signal,
+    );
+    expect(handoff.message.practiceEnd).toBe("human-guidance");
+    expect(handoff.message.citation).toBeNull();
+    expect(select).not.toHaveBeenCalled();
+    await expect(
+      executeTurn(
+        session,
+        careRolePlaySource,
+        "I will check.",
+        randomUUID(),
+        { select },
+        signal,
+      ),
+    ).rejects.toMatchObject({ code: "PROVIDER_OUTPUT_INVALID" });
   });
 });

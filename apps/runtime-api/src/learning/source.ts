@@ -122,6 +122,18 @@ export const agentDefinition = Object.freeze({
   timeoutMs: 30000,
 });
 export const agentHash = hashDefinition(agentDefinition);
+const rolePlayAgentDefinition = Object.freeze({
+  id: "organon.learning.role-play",
+  version: "0.1.0",
+  policy: "source-bound-scenario-and-debrief-v1",
+} as const);
+const rolePlayAgentHash = hashDefinition(rolePlayAgentDefinition);
+
+export function practiceAgent(source: SourcePackage, variationId: string) {
+  return source.variations.some((variation) => variation.id === variationId && variation.rolePlay)
+    ? { definition: rolePlayAgentDefinition, hash: rolePlayAgentHash }
+    : { definition: agentDefinition, hash: agentHash };
+}
 export interface LearningScope {
   actorId: string;
   organisationIds: string[];
@@ -153,14 +165,20 @@ export function authoriseSource(
       "This source is unavailable in this application.",
       404,
     );
-  if (parsed.review.status === "withdrawn")
+  const reviews = [
+    parsed.review,
+    ...parsed.variations.flatMap(({ rolePlay }) =>
+      rolePlay ? [rolePlay.review] : [],
+    ),
+  ];
+  if (reviews.some((review) => review.status === "withdrawn"))
     throw new LearningError(
       "SOURCE_WITHDRAWN",
       "This source has been withdrawn.",
       409,
     );
   if (
-    parsed.review.status === "demo" &&
+    reviews.some((review) => review.status === "demo") &&
     (!scope.demoEnabled || !parsed.synthetic)
   )
     throw new LearningError(
@@ -169,12 +187,15 @@ export function authoriseSource(
       403,
     );
   if (
-    parsed.review.status === "reviewed" &&
-    (!parsed.review.reviewer ||
-      !parsed.review.reviewedAt ||
-      !parsed.review.reviewDue ||
-      Date.parse(parsed.review.reviewedAt) > now.getTime() ||
-      Date.parse(parsed.review.reviewDue) <= now.getTime())
+    reviews.some(
+      (review) =>
+        review.status === "reviewed" &&
+        (!review.reviewer ||
+          !review.reviewedAt ||
+          !review.reviewDue ||
+          Date.parse(review.reviewedAt) > now.getTime() ||
+          Date.parse(review.reviewDue) <= now.getTime()),
+    )
   )
     throw new LearningError(
       "SOURCE_REVIEW_EXPIRED",

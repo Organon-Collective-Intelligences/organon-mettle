@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "@organon/judgement-soul": "workspace:*",
+    "@organon/judgement-soul": "link:../../../judgement-soul",
     "@langchain/langgraph": "1.7.5",
     "zod": "^4.6.7"
   },

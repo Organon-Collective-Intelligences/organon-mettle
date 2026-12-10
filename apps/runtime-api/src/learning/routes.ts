@@ -14,7 +14,7 @@ import type {
 import type { Auth } from "../auth.ts";
 import {
   authoriseSource,
-  agentHash,
+  practiceAgent,
   hashDefinition,
   LearningError,
 } from "./source.ts";
@@ -27,6 +27,7 @@ export interface LearningDependencies {
   store: LearningStore;
   sources: SourcePackage[];
   demoEnabled: boolean;
+  liveRolePlay?: boolean;
   providers: Partial<
     Record<
       | "reference"
@@ -140,6 +141,7 @@ export async function registerLearning(
     });
     return {
       sources,
+      rolePlayProviders: deps.liveRolePlay && deps.providers.private ? ["reference", "private"] : ["reference"],
       providers: [
         ...Object.keys(deps.providers),
         ...((await deps.personalProviders?.list(auth.id)) ?? []),
@@ -188,12 +190,13 @@ export async function registerLearning(
       );
     const id = randomUUID(),
       runId = randomUUID();
+    const agent = practiceAgent(source, variation.id);
     const session: PracticeSession = {
       id,
       appId: input.appId,
-      agentId: "organon.learning.companion",
-      agentVersion: "0.1.0",
-      definitionHash: agentHash,
+      agentId: agent.definition.id,
+      agentVersion: agent.definition.version,
+      definitionHash: agent.hash,
       sourceId: source.id,
       sourceVersion: source.version,
       sourceHash: hashDefinition(source),
@@ -243,7 +246,12 @@ export async function registerLearning(
       const appId = appOf(request),
         id = idOf(request),
         turn = practiceTurnSchema.parse(request.body);
-      const { source } = await sessionFor(auth, appId, id);
+      const { source, session } = await sessionFor(auth, appId, id);
+      const scenario = source.variations.find((variation) => variation.id === session.variationId)?.rolePlay;
+      if ((turn.finish && !scenario) || (scenario && turn.expectedTurns === undefined))
+        throw new LearningError("INVALID_PRACTICE_ACTION", "Resume the scenario and choose an available practice action.");
+      if (scenario && turn.provider !== "reference" && !(deps.liveRolePlay && turn.provider === "private"))
+        throw new LearningError("MODEL_ROUTE_NOT_ALLOWED", "This model route is not enabled for role-play.", 403);
       const provider = turn.provider.endsWith("-personal")
         ? await deps.personalProviders?.resolve(auth.id, turn.provider)
         : deps.providers[turn.provider];
@@ -301,6 +309,7 @@ export async function registerLearning(
           pending.run.id,
           provider,
           controller.signal,
+          turn.finish,
         );
         controller.signal.throwIfAborted();
         // Recheck publication, membership, agent and source version immediately before persistence/delivery.

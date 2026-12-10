@@ -8,11 +8,12 @@ import type {
 import {
   authoriseSource,
   hashDefinition,
-  agentHash,
+  practiceAgent,
   LearningError,
 } from "./source.ts";
 import type { LearningScope } from "./source.ts";
 import type { LearningProvider, SelectionResult } from "./provider.ts";
+import { playScenario } from "./role-play-agent.ts";
 export function checkSession(
   session: PracticeSession,
   source: SourcePackage,
@@ -36,7 +37,8 @@ export function checkSession(
       "The source has changed. Start a new practice session.",
       409,
     );
-  if (session.definitionHash !== agentHash)
+  const agent = practiceAgent(source, session.variationId);
+  if (session.definitionHash !== agent.hash || session.agentId !== agent.definition.id || session.agentVersion !== agent.definition.version)
     throw new LearningError(
       "AGENT_CHANGED",
       "The learning agent has changed. Start a new session.",
@@ -93,6 +95,7 @@ export async function executeTurn(
   runId: string,
   provider: LearningProvider,
   signal: AbortSignal,
+  finish = false,
 ): Promise<{
   message: PracticeMessage;
   route: SelectionResult;
@@ -112,6 +115,30 @@ export async function executeTurn(
   const variation = source.variations.find(
     (item) => item.id === session.variationId,
   );
+  if (variation?.rolePlay) {
+    const scene = await playScenario(
+      session,
+      variation,
+      text,
+      provider,
+      signal,
+      finish,
+    );
+    const handoff = scene.end === "human-guidance";
+    const message = sourceMessage(
+      source,
+      runId,
+      scene.text,
+      scene.end ? "companion" : "roleplayer",
+    );
+    if (scene.branch) message.scenarioBranch = scene.branch;
+    if (scene.end) message.practiceEnd = scene.end;
+    if (handoff) {
+      message.citation = null;
+      message.adapted = false;
+    }
+    return { message, route: scene.route, handoff };
+  }
   const graph = new StateGraph(TurnState)
     .addNode("check_context", () => {
       signal.throwIfAborted();

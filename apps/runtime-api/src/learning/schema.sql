@@ -20,6 +20,17 @@ CREATE TABLE IF NOT EXISTS learning.runs (
  UNIQUE(conversation_id,request_id)
 );
 ALTER TABLE learning.runs ADD COLUMN IF NOT EXISTS inference_region text CHECK(inference_region IS NULL OR inference_region='eu');
+-- Usage reporting can retain app and outcome metadata without widening access
+-- to the private learning conversations or needing the original run to survive.
+ALTER TABLE accounts.learning_usage
+ ADD COLUMN IF NOT EXISTS app_id text CHECK(app_id IN ('care-studio','salutigenic-grow','work-bench','soil-garden')),
+ ADD COLUMN IF NOT EXISTS outcome text CHECK(outcome IN ('completed','awaiting_human'));
+UPDATE accounts.learning_usage u
+SET app_id=COALESCE(u.app_id,r.app_id),
+    outcome=COALESCE(u.outcome,CASE WHEN u.status='committed' AND r.status IN ('completed','awaiting_human') THEN r.status END)
+FROM learning.runs r
+WHERE r.id=u.run_id AND r.owner_id=u.person_id
+  AND (u.app_id IS NULL OR (u.outcome IS NULL AND u.status='committed' AND r.status IN ('completed','awaiting_human')));
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_learning_turn ON learning.runs(conversation_id) WHERE status='running';
 ALTER TABLE learning.conversations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE learning.conversations FORCE ROW LEVEL SECURITY;

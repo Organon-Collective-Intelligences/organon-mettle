@@ -24,7 +24,10 @@ try {
   await client.query(
     await readFile(new URL("./soul/schema.sql", import.meta.url), "utf8"),
   );
-  console.log("Account, learning and personal-provider databases migrated.");
+  await client.query(
+    await readFile(new URL("./care-research/schema.sql", import.meta.url), "utf8"),
+  );
+  console.log("Account, learning, provider and care research databases migrated.");
 } finally {
   await client.end();
 }

@@ -227,7 +227,11 @@ export function createLearningStore(transaction: Transaction): LearningStore {
             "The daily learning-run limit has been reached.",
             429,
           );
-        if (session.turns >= 8 || session.runs.length >= 20)
+        if (turn.expectedTurns !== undefined && turn.expectedTurns !== session.turns)
+          throw new LearningError("STALE_PRACTICE", "The practice changed. Resume it before replying.", 409);
+        if (session.messages.some((message) => message.practiceEnd))
+          throw new LearningError("PRACTICE_FINISHED", "Start a new practice to try again.", 409);
+        if ((!turn.finish && session.turns >= 8) || session.runs.length >= 20)
           throw new LearningError(
             "TURN_LIMIT",
             "This practice has reached its limit. Start a new session.",
@@ -242,8 +246,7 @@ export function createLearningStore(transaction: Transaction): LearningStore {
         const planCode = (selectedPlan?.plan_code ??
           "care-worker-direct") as keyof typeof subscriptionPlanCatalog;
         const plan = subscriptionPlanCatalog[planCode];
-        const reserveTokens =
-          Math.max(1, Math.ceil(turn.text.length / 4)) + 1024;
+        const reserveTokens = turn.finish ? 0 : Math.max(1, Math.ceil(turn.text.length / 4)) + 1024;
         if (selectedPlan?.sponsor_org_id)
           await db.query(
             "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
@@ -349,10 +352,10 @@ export function createLearningStore(transaction: Transaction): LearningStore {
           ],
         );
         await db.query(
-          "INSERT INTO accounts.learning_usage(person_id,organisation_id,run_id,tokens,estimated,status) VALUES($1,$2,$3,$4,true,'reserved')",
-          [actor, selectedPlan?.sponsor_org_id ?? null, runId, reserveTokens],
+          "INSERT INTO accounts.learning_usage(person_id,organisation_id,run_id,tokens,estimated,status,app_id) VALUES($1,$2,$3,$4,true,'reserved',$5)",
+          [actor, selectedPlan?.sponsor_org_id ?? null, runId, reserveTokens, app],
         );
-        session = {
+        if (!turn.finish) session = {
           ...session,
           messages: [
             ...session.messages,
@@ -432,12 +435,13 @@ export function createLearningStore(transaction: Transaction): LearningStore {
         const inputTokens = route.inputTokens ?? estimatedInput;
         const outputTokens = route.outputTokens ?? estimatedOutput;
         const committedUsage = await db.query(
-          "UPDATE accounts.learning_usage SET tokens=$2,estimated=$3,status='committed' WHERE run_id=$1 AND person_id=$4 AND status='reserved'",
+          "UPDATE accounts.learning_usage SET tokens=$2,estimated=$3,status='committed',outcome=$5 WHERE run_id=$1 AND person_id=$4 AND status='reserved'",
           [
             runId,
             inputTokens + outputTokens,
             route.inputTokens === null || route.outputTokens === null,
             actor,
+            handoff ? "awaiting_human" : "completed",
           ],
         );
         if (!committedUsage.rowCount)
@@ -452,7 +456,7 @@ export function createLearningStore(transaction: Transaction): LearningStore {
             id,
             JSON.stringify({
               ...session,
-              turns: session.turns + 1,
+              turns: session.turns + (message.practiceEnd === "finished" ? 0 : 1),
               messages: [...session.messages, message],
               runs: [],
             }),

@@ -2,27 +2,28 @@
 
 ## Preparation
 
-Use a fictional situation, never a real care record. Start the three local services with `pnpm dev:https` from Mettle after installing both repos. Trust only the generated public CA certificate in your browser, then open https://organon.localhost:4443. The local identity service uses its existing loopback HTTP address. Test email is visible only in local Mailpit at http://127.0.0.1:8025; it is not delivered to a real inbox.
+Use a fictional situation, never a real care record. Run `npm ci` in the sibling `judgement-soul` repository first, then install Mettle and Platform with `pnpm install --frozen-lockfile`. Use two terminals: `pnpm dev` in Mettle and `pnpm dev` in Platform. Soul is an in-process module and needs no third server. After editing Soul, build it and restart Mettle. Trust only the generated public CA certificate in your browser, then open https://organon.localhost:4443. The local identity service uses its existing loopback HTTP address. Test email is visible only in local Mailpit at http://127.0.0.1:8025; it is not delivered to a real inbox.
 
-## What to try
+## Care Studio cloud conversation
 
-1. Use an existing account, or register a fictional account; verify email and set up an authenticator. Confirm the existing account/settings/learning journeys still work.
-2. In Learn, select **Try guided enquiry**. Read the attribution/privacy note and confirm fictional input. Start the example.
-3. Check the acknowledgement feels proportionate and does not assume a diagnosis. Read the four cards. Use Tab and Enter as well as the pointer; try a phone width and enlarged browser text.
-4. Choose **Be heard**, then **Change direction**. Repeat Understand, Find a path, Connect. Each should do something different. Expand **How this response was made** to see the selected strategy and capability.
-5. Understand must clearly say approved research is unavailable and offer no invented citations. The flow must not pretend to provide clinical advice or a live model answer.
-6. Use **Something else / your own words**. Check it accepts your direction without locking you into a permanent profile.
-7. Stop. Check no further enquiry action is offered. Reload saved enquiry; it remains stopped. Delete it; the starting form returns. After one hour, an undeleted session is unavailable and is removed by runtime cleanup.
-8. Disconnect/reconnect the network or stop/restart Mettle. A failed action should show an honest error, support retry of the same event and offer reload of the authoritative saved state.
-9. Sign out; protected experience content must disappear. A different account or app must not retrieve your session.
-10. Open BE separately on http://127.0.0.1:5178 and choose **Check Mettle connection**. This only checks runtime compatibility and authentication. Sessions on `organon.localhost` and `127.0.0.1` use different cookie hosts; sign in through the HTTP loopback Care Studio origin for the current BE loopback check. Business records should stay local.
+1. Create a key at [OpenRouter API Keys](https://openrouter.ai/settings/keys).
+2. Add these settings to Mettle’s ignored `infra/learning/secrets/.env.local`. Replace the placeholder in your local editor. Keep the key out of chat and Git.
 
-## Feedback requested before expanding
+   ```dotenv
+   SOUL_UC00_MODEL_PROVIDER=openrouter
+   SOUL_UC00_MODEL=openrouter/free
+   OPENROUTER_API_KEY=replace-with-your-key
+   ```
 
-- Did the acknowledgement and cards help you decide what to do?
-- Could you pause, change direction and stop without effort?
-- Was it clear which text was reference/adapted material and whether evidence existed?
-- Did anything feel like a diagnosis, pressure to continue or an unsupported claim?
-- Did you lose focus, encounter overflow, or struggle with keyboard/zoom/phone use?
+   The free router selects an available model. To repeat tests with the same model, replace `openrouter/free` with a compatible model ID ending in `:free` from the [free models catalogue](https://openrouter.ai/collections/free-models/). The requested route must support JSON output. Mettle requests zero-cost routing and does not fall back to a local model.
 
-Record app, approximate time, fictional scenario, action, expected/observed result and severity. Avoid passwords, API keys, personal care information or authenticator secrets in feedback. Human review is required before replacing these reference responses with reviewed content or live capabilities.
+3. Restart Mettle with `pnpm dev:https`. Open [Care Studio](https://organon.localhost:4443), sign in and type directly in the **Message** box. Use invented details. The configured cloud provider receives recent conversation turns.
+
+   > I’m 49. My home works for me now, but as I age I want to stay active and independent. What would everyday life in a longevity village be like?
+
+4. Check the reply and the choices underneath it. Three proposal agents may return up to three grounded directions, followed by **Talk more**. Choose **Talk more** and type “Actually, being able to walk to shops is more important to me.” The next turn should reflect the correction and keep the conversation in place.
+5. Use **New conversation** to clear the saved conversation and return to the main message box.
+
+A missing key, incompatible model response or exhausted quota appears as an unavailable reply. The conversation does not insert a prepared answer in its place. Public video search is a separate capability. It requires `SOUL_UC00_YOUTUBE_API_KEY` and displays results in the conversation when enabled.
+
+The exact opening above is also in the authenticated Playwright test `UC00 exact opening`. The test verifies the visible conversation and sends an opaque action ID when the cloud supplies a proposal. Set `ORGANON_TEST_REQUIRE_LIVE_PROPOSALS=1` to require an actual proposal in the live smoke test. The deterministic Mettle test uses the same opening to check source grounding, duplicate removal, dispatch of the proposed task and context correction.

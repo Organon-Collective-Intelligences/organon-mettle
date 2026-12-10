@@ -1,5 +1,7 @@
 import { it, expect } from "vitest";
 import { readdir, readFile } from "node:fs/promises";
+const privilegedImport =
+  /from\s+["'](?:node:|@organon\/(?:mettle-api|runtime["']|judgement-soul(?!\/contracts["']))|@langchain\/)/;
 async function files(root: URL): Promise<URL[]> {
   const result: URL[] = [];
   for (const entry of await readdir(root, { withFileTypes: true })) {
@@ -20,8 +22,22 @@ it("browser contracts and runtime client cannot import privileged or framework c
       new URL(`../packages/${name}/src/`, import.meta.url),
     )) {
       const source = await readFile(file, "utf8");
-      expect(source, file.pathname).not.toMatch(
-        /from\s+["'](?:node:|@organon\/(?:mettle-api|runtime["']|judgement-soul)|@langchain\/)/,
-      );
+      expect(source, file.pathname).not.toMatch(privilegedImport);
     }
+});
+
+it("allows only the Soul contracts subpath in browser dependencies", () => {
+  expect(
+    'export { soulDirectionSchema } from "@organon/judgement-soul/contracts";',
+  ).not.toMatch(privilegedImport);
+  for (const name of [
+    "@organon/judgement-soul",
+    "@organon/judgement-soul/intent",
+    "@organon/judgement-soul/contracts/unsafe",
+    "@organon/runtime",
+    "@organon/mettle-api",
+    "node:fs",
+    "@langchain/langgraph",
+  ])
+    expect(`import { unsafe } from "${name}";`).toMatch(privilegedImport);
 });

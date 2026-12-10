@@ -4,12 +4,24 @@ import type {
   ExperienceDocument,
   ExperienceAction,
 } from "@organon/experience-contracts";
-import type { SoulState, EnquiryPlan } from "@organon/judgement-soul";
-import { spectrum } from "@organon/judgement-soul";
+import type {
+  SoulState,
+  EnquiryPlan,
+  ExperienceIntent,
+} from "@organon/judgement-soul";
+import { createExperienceIntent } from "@organon/judgement-soul";
 import type { CapabilityResult } from "@organon/runtime";
 export const componentManifest = {
   version: "1",
-  types: ["companion_message", "choice_spectrum", "status", "response_text"],
+  types: [
+    "companion_message",
+    "choice_spectrum",
+    "status",
+    "response_text",
+    "priority_editor",
+    "village_scenario",
+    "source_results",
+  ],
   accessibility: { keyboard: true, reducedMotion: true, textAlternative: true },
 } as const;
 export function composeExperience(
@@ -18,16 +30,19 @@ export function composeExperience(
     applicationId: ExperienceDocument["applicationId"];
     revision: number;
     state: SoulState;
+    intent?: ExperienceIntent;
     plan: EnquiryPlan;
     results: CapabilityResult[];
   },
   idFactory: () => string = randomUUID,
 ): ExperienceDocument {
   const { state, plan } = input;
+  const intent = input.intent ?? createExperienceIntent(state);
   const actions: ExperienceAction[] = [];
   const add = (
     kind:
       | "free_text"
+      | "confirm_priority"
       | "ask_to_stop"
       | "change_direction"
       | "set_depth"
@@ -60,32 +75,103 @@ export function composeExperience(
     });
     add("ask_to_stop");
   } else {
-    if (!state.direction) {
+    if (
+      state.uc00 &&
+      !state.uc00.dialogue &&
+      intent.allowedActionKinds.includes("confirm_priority")
+    ) {
       blocks.push({
-        id: "acknowledgement",
-        type: "companion_message",
+        id: "future-home-priority",
+        type: "priority_editor",
         props: {
-          text: "That sounds difficult. We can take this at your pace. What would help you now?",
+          actionId: add("confirm_priority"),
+          priority: state.uc00.priority ?? "",
         },
       });
+    }
+    if (intent.communication === "offer-spectrum") {
+      const live = state.uc00?.dialogue;
+      if (live) {
+        for (const result of input.results) {
+          if (
+            state.direction === "village-examples" &&
+            result.sources?.length
+          ) {
+            blocks.push({
+              id: "turn-sources",
+              type: "source_results",
+              props: { text: result.text, sources: result.sources },
+            });
+          } else {
+            blocks.push({
+              id: "turn-reply",
+              type: "companion_message",
+              props: { text: result.text },
+            });
+          }
+        }
+      } else
+        blocks.push({
+          id: "acknowledgement",
+          type: "companion_message",
+          props: {
+            text: state.uc00
+              ? "Let’s start with what you want to keep doing as you age and what that could mean for your future home."
+              : "That sounds difficult. We can take this at your pace. What would help you now?",
+          },
+        });
       const actionId = idFactory();
       actions.push({
         id: actionId,
         kind: "select_direction",
-        choiceIds: spectrum.map((item) => item.id),
+        choiceIds: intent.choices.map((item) => item.id),
       });
       blocks.push({
         id: "directions",
         type: "choice_spectrum",
         props: {
-          prompt: "What would help you now?",
+          prompt: live
+            ? "How would you like to continue?"
+            : "What would help you now?",
           actionId,
-          choices: spectrum,
+          choices: intent.choices,
+          ...(live
+            ? { inlineTalk: true as const }
+            : state.uc00
+              ? { explicitSubmit: true as const }
+              : {}),
           freeTextActionId: add("free_text"),
         },
       });
     } else {
-      for (const [index, result] of input.results.entries())
+      for (const [index, result] of input.results.entries()) {
+        if (state.direction === "village-examples") {
+          blocks.push({
+            id: `sources-${index}`,
+            type: "source_results",
+            props: { text: result.text, sources: result.sources ?? [] },
+          });
+          continue;
+        }
+        if (
+          state.direction === "village-life" &&
+          result.status === "complete"
+        ) {
+          blocks.push({
+            id: `scenario-${index}`,
+            type: "village_scenario",
+            props: {
+              text: result.text,
+              ...(result.uncertainty[0] ? { note: result.uncertainty[0] } : {}),
+              checks: [
+                "Walking routes and transport",
+                "Access to everyday services",
+                "What support is available and when",
+              ],
+            },
+          });
+          continue;
+        }
         blocks.push({
           id: `response-${index}`,
           type: "response_text",
@@ -95,6 +181,7 @@ export function composeExperience(
             uncertainty: result.uncertainty,
           },
         });
+      }
       blocks.push({
         id: "progress",
         type: "status",
@@ -102,9 +189,13 @@ export function composeExperience(
           state: input.results.some((item) => item.status === "unavailable")
             ? "unavailable"
             : "complete",
-          message: input.results.some((item) => item.status === "unavailable")
-            ? "The requested evidence service is unavailable. No scientific explanation has been generated."
-            : "Your chosen enquiry direction has been followed using a synthetic reference capability.",
+          message: state.uc00
+            ? input.results.some((item) => item.status === "unavailable")
+              ? "This direction is temporarily unavailable."
+              : "You can change direction, update your priority or stop."
+            : input.results.some((item) => item.status === "unavailable")
+              ? "The requested evidence service is unavailable. No scientific explanation has been generated."
+              : "Your chosen enquiry direction has been followed using a synthetic reference capability.",
         },
       });
       add("change_direction");
@@ -123,5 +214,78 @@ export function composeExperience(
     revision: input.revision,
     blocks,
     allowedActions: actions,
+  });
+}
+
+/** Render the proposals from this turn. Actions contain opaque IDs only. */
+export function composeLiveExperience(
+  previous: ExperienceDocument,
+  reply: string,
+  proposals: readonly { id: string; label: string }[],
+  search?: CapabilityResult & { kind?: "evidence" },
+  protocol?: Extract<ExperienceDocument["blocks"][number], { type: "judgement_protocol" }>["props"],
+  journey?: Extract<ExperienceDocument["blocks"][number], { type: "companion_message" }>["props"]["journey"],
+): ExperienceDocument {
+  const freeTextActionId = randomUUID();
+  return experienceDocumentSchema.parse({
+    ...previous,
+    blocks: [
+      { id: "turn-reply", type: "companion_message", props: { text: reply, ...(journey ? { journey } : {}) } },
+      ...(search
+        ? [
+            {
+              id: "turn-sources",
+              type: "source_results",
+              props: {
+                text: search.text,
+                sources: search.sources ?? [],
+                ...(search.kind ? { kind: search.kind } : {}),
+              },
+            },
+          ]
+        : []),
+      {
+        id: "turn-options",
+        type: "proposal_spectrum",
+        props: {
+          choices: proposals.map((proposal) => ({
+            actionId: proposal.id,
+            title: proposal.label,
+          })),
+          freeTextActionId,
+        },
+      },
+      ...(protocol ? [{ id: "judgement-protocol", type: "judgement_protocol", props: protocol }] : []),
+    ],
+    allowedActions: [
+      ...proposals.map((proposal) => ({
+        id: proposal.id,
+        kind: "select_proposal",
+      })),
+      { id: freeTextActionId, kind: "free_text" },
+    ],
+  });
+}
+
+/** Compose the deterministic village example and its server-issued controls. */
+export function composeVillageExperience(
+  previous: ExperienceDocument,
+  enquiry: Omit<Extract<ExperienceDocument["blocks"][number], { type: "village_enquiry" }>["props"], "actionId">,
+  reply?: string,
+): ExperienceDocument {
+  const actionId = randomUUID();
+  const feedbackActionId = enquiry.feedback ? undefined : randomUUID();
+  return experienceDocumentSchema.parse({
+    ...previous,
+    blocks: [
+      ...(reply ? [{ id: "village-reply", type: "companion_message", props: { text: reply } }] : []),
+      { id: "village-enquiry", type: "village_enquiry", props: { ...enquiry, actionId, feedbackActionId } },
+    ],
+    allowedActions: [
+      { id: actionId, kind: "steer_village" },
+      ...(feedbackActionId ? [{ id: feedbackActionId, kind: "submit_feedback" }] : []),
+      { id: randomUUID(), kind: "free_text" },
+      { id: randomUUID(), kind: "ask_to_stop" },
+    ],
   });
 }

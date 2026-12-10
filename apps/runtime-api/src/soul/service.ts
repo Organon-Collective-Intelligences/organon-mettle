@@ -1,19 +1,38 @@
 import { z } from "zod";
-import { soulDirectionSchema } from "@organon/experience-contracts";
+import { soulDepthSchema, soulDirectionSchema } from "@organon/experience-contracts";
 import { randomUUID, createHash } from "node:crypto";
 import {
   observe,
   applySelection,
   compileEnquiry,
+  createExperienceIntent,
+  openVillageEnquiry,
+  applyVillageNudge,
+  describeVillageEnquiry,
+  villageNudgeSchema,
+  readVillageFocusCorrection,
+  readVillageQuestionTopic,
+  villageFocusQuestion,
+  recordVillageProtocol,
+  suggestCarePractice,
+  carePracticeNeedsHuman,
 } from "@organon/judgement-soul";
 import type { SoulState } from "@organon/judgement-soul";
-import { composeExperience } from "@organon/experience-composer";
+import { composeExperience, composeLiveExperience, composeVillageExperience } from "@organon/experience-composer";
 import { createReferenceCapabilities, executeEnquiry } from "@organon/runtime";
-import { soulSessionViewSchema } from "@organon/experience-contracts";
+import { soulSessionViewSchema, villageActivitySchema, villageFeedbackSchema } from "@organon/experience-contracts";
 import type {
   ExperienceEvent,
+  JudgementProtocol,
   SoulSessionView,
 } from "@organon/experience-contracts";
+import { registerUc00 } from "./uc00.ts";
+import { composeLiveTurn, isForfarVillageEnquiry } from "./live.ts";
+
+import { linkExtraction } from "./links.ts";
+import { researchRequest, type Research } from "../care-research/research.ts";
+import { composeAgeingTurn, restyleAgeingReply, type AgeingDependencies, type AgeingModelRoute } from "./ageing.ts";
+
 export class SoulError extends Error {
   statusCode: number;
   code: string;
@@ -29,12 +48,113 @@ export interface SoulRecord {
   state: SoulState;
   view: SoulSessionView;
 }
-const registry = createReferenceCapabilities();
+const registry = registerUc00(createReferenceCapabilities()).register(linkExtraction);
+export const listSoulCapabilities = () => registry.names();
+function preparedExecution(origin: JudgementProtocol["execution"]["origin"]): JudgementProtocol["execution"] {
+  return { modelCalls: 0, externalToolCalls: 0, context: "current-conversation", origin };
+}
+
+function composeVillage(
+  record: SoulRecord,
+  activity: z.infer<typeof villageActivitySchema> = "opened",
+  reply?: string,
+  feedback?: z.infer<typeof villageFeedbackSchema>,
+  previousProtocol?: JudgementProtocol,
+): SoulRecord {
+  const enquiry = record.state.villageEnquiry!;
+  return {
+    state: record.state,
+    view: soulSessionViewSchema.parse({
+      ...record.view,
+      document: composeVillageExperience(record.view.document, {
+        direction: enquiry.direction,
+        topic: enquiry.topic,
+        activity,
+        protocol: feedback || activity === "medium"
+          ? previousProtocol
+          : recordVillageProtocol(enquiry, activity,
+              activity === "depth" ? previousProtocol?.replyRevision ?? record.view.document.revision : record.view.document.revision,
+              preparedExecution("prepared-example")),
+        feedback,
+        focus: enquiry.focus,
+        depth: enquiry.depth,
+        medium: enquiry.medium,
+        ...describeVillageEnquiry(enquiry),
+      }, reply ?? (enquiry.focus && enquiry.topic !== "energy-bills" ? villageFocusQuestion(enquiry.focus) : undefined)),
+      decision: {
+        ...record.view.decision,
+        strategy: "explain",
+        capabilities: [],
+        status: "ready",
+        mode: "synthetic-reference",
+      },
+    }),
+  };
+}
+
+async function composeCareResearch(record: SoulRecord, research: Research): Promise<SoulRecord | undefined> {
+  if (
+    record.view.document.applicationId !== "care-studio" ||
+    record.state.stopped ||
+    record.state.urgent
+  ) return;
+  const request = researchRequest(record.state.input);
+  if (!request) return;
+  const result = await research(request);
+  const sources = result.sources?.length
+    ? { ...result, kind: "evidence" as const, text: result.uncertainty[0] || "Sources read for this reply." }
+    : undefined;
+  return {
+    state: record.state,
+    view: soulSessionViewSchema.parse({
+      ...record.view,
+      document: composeLiveExperience(record.view.document, result.text, [], sources),
+      decision: {
+        ...record.view.decision,
+        strategy: "explain",
+        capabilities: ["care.research"],
+        status: result.status,
+        mode: "live-conversation",
+      },
+    }),
+  };
+}
+
 async function compose(
   owner: string,
   applicationId: SoulSessionView["document"]["applicationId"],
   record: SoulRecord,
+  research?: Research,
 ): Promise<SoulRecord> {
+  const practiceTopic = applicationId === "care-studio" && !record.state.stopped && !record.state.urgent
+    ? suggestCarePractice(record.state.input) : undefined;
+  if (practiceTopic) {
+    const needsHuman = carePracticeNeedsHuman(record.state.input);
+    const document = composeLiveExperience(record.view.document,
+      needsHuman
+        ? "For a real resident’s care, follow your care home’s procedures and contact the responsible supervisor or clinician. If there is immediate danger, use your emergency procedure."
+        : "For care on shift, use the person’s current authorised plan and ask your supervisor if it is unclear. You can use Practice to rehearse what you would say in a fictional situation.",
+      [],
+    );
+    return { ...record, view: soulSessionViewSchema.parse({ ...record.view, document,
+      decision: { ...record.view.decision, strategy: needsHuman ? "escalate" : "explain",
+        capabilities: [], status: needsHuman ? "needs-human" : "complete",
+        practiceTopic: needsHuman ? undefined : practiceTopic },
+    }) };
+  }
+  if (research) {
+    const result = await composeCareResearch(record, research);
+    if (result) return result;
+  }
+  if (record.state.villageEnquiry && !record.state.stopped && !record.state.urgent)
+    return composeVillage(record);
+  if (
+    record.state.uc00?.dialogue &&
+    !record.state.stopped &&
+    !record.state.urgent
+  ) {
+    return composeLiveTurn(record);
+  }
   const plan = compileEnquiry(record.state);
   const results = await executeEnquiry(plan, registry, {
     actorId: owner,
@@ -42,15 +162,34 @@ async function compose(
     applicationId,
     runId: randomUUID(),
     grants: registry.names(),
+    ...(record.state.uc00
+      ? { timeoutMs: record.state.uc00.dialogue ? 60000 : 12000 }
+      : {}),
   });
-  const document = composeExperience({
+  let document = composeExperience({
     id: record.view.id,
     applicationId,
     revision: record.view.document.revision,
     state: record.state,
+    intent: createExperienceIntent(record.state, results[0]?.suggestions),
     plan,
     results,
   });
+  if (record.state.villageEnquiry && (record.state.stopped || record.state.urgent)) {
+    document = {
+      ...document,
+      blocks: [...document.blocks, {
+        id: "judgement-protocol",
+        type: "judgement_protocol",
+        props: recordVillageProtocol(
+          record.state.villageEnquiry,
+          record.state.stopped ? "stopped" : "urgent",
+          document.revision,
+          preparedExecution("local-policy"),
+        ),
+      }],
+    };
+  }
   const status = record.state.stopped
     ? "stopped"
     : record.state.urgent
@@ -60,8 +199,26 @@ async function compose(
         : record.state.direction
           ? "complete"
           : "ready";
+  const assistant = results[0];
+  const scope = record.state.uc00;
+  const state =
+    scope?.dialogue && assistant?.status === "complete"
+      ? {
+          ...record.state,
+          uc00: {
+            ...scope,
+            dialogue: [
+              ...scope.dialogue,
+              {
+                role: "assistant" as const,
+                content: assistant.text.slice(0, 2000),
+              },
+            ].slice(-8),
+          },
+        }
+      : record.state;
   return {
-    state: record.state,
+    state,
     view: soulSessionViewSchema.parse({
       ...record.view,
       document,
@@ -71,7 +228,9 @@ async function compose(
         status,
         agentId: "organon.judgement-soul",
         agentVersion: "0.1.0",
-        mode: "synthetic-reference",
+        mode: record.state.uc00?.dialogue
+          ? "live-conversation"
+          : "synthetic-reference",
       },
     }),
   };
@@ -80,10 +239,26 @@ export async function startRecord(
   owner: string,
   applicationId: SoulSessionView["document"]["applicationId"],
   input: string,
+  liveConversation?: true,
+  judgementLoop?: "village-v1" | "ageing-v1",
+  research?: Research,
+  ageing?: AgeingDependencies,
+  modelRoute: AgeingModelRoute = "default",
+  signal?: AbortSignal,
 ): Promise<SoulRecord> {
   const id = randomUUID();
-  return compose(owner, applicationId, {
-    state: observe(input),
+  const villageEnquiry = judgementLoop === "village-v1" && applicationId === "care-studio" && !suggestCarePractice(input) &&
+    !(liveConversation && isForfarVillageEnquiry(input))
+    ? openVillageEnquiry(input)
+    : undefined;
+  const useAgeing = judgementLoop === "ageing-v1" && applicationId === "care-studio";
+  if (useAgeing && !ageing) throw new SoulError("AGEING_UNAVAILABLE", "Ageing-well exploration is unavailable.", 503);
+  const record: SoulRecord = {
+    state: {
+      ...observe(input, !useAgeing && !villageEnquiry && liveConversation),
+      ...(villageEnquiry ? { villageEnquiry } : {}),
+      ...(useAgeing ? { ageingEnquiry: { modelRoute, opening: input, options: [] } } : {}),
+    },
     view: {
       id,
       expiresAt: new Date(Date.now() + 3600000).toISOString(),
@@ -105,12 +280,18 @@ export async function startRecord(
         mode: "synthetic-reference",
       },
     },
-  });
+  };
+  if (useAgeing && !record.state.urgent)
+    return composeAgeingTurn(record, ageing!, undefined, signal);
+  return compose(owner, applicationId, record, research);
 }
 export async function advanceRecord(
   owner: string,
   record: SoulRecord,
   event: ExperienceEvent,
+  research?: Research,
+  ageing?: AgeingDependencies,
+  signal?: AbortSignal,
 ): Promise<SoulRecord> {
   const doc = record.view.document;
   if (event.experienceId !== doc.experienceId)
@@ -132,6 +313,128 @@ export async function advanceRecord(
       "This action is not offered.",
       403,
     );
+  if (record.state.ageingEnquiry) {
+    const enquiry = record.state.ageingEnquiry;
+    const next: SoulRecord = {
+      state: record.state,
+      view: { ...record.view, document: { ...doc, revision: doc.revision + 1 } },
+    };
+    if (action.kind === "ask_to_stop" || action.kind === "free_text") {
+      next.state = applySelection(record.state, action.kind, event.payload);
+      if (next.state.stopped || next.state.urgent)
+        return compose(owner, doc.applicationId, next);
+      if (ageing) {
+        next.state.ageingEnquiry = {
+          ...enquiry,
+          history: [...(enquiry.history ?? []), { kind: "message" as const, text: next.state.input }].slice(-6),
+        };
+        return composeAgeingTurn(next, ageing, undefined, signal);
+      }
+    }
+    if (ageing && action.kind === "select_proposal") {
+      z.strictObject({}).parse(event.payload);
+      const selected = enquiry.options.find((option) => option.id === action.id);
+      if (selected) {
+        next.state = { ...next.state, ageingEnquiry: {
+          ...enquiry,
+          history: [...(enquiry.history ?? []), { kind: "selected-enquiry" as const, text: selected.enquiry }].slice(-6),
+        } };
+        return composeAgeingTurn(next, ageing, selected, signal);
+      }
+    }
+    if (ageing && action.kind === "set_depth") {
+      const { depth } = z.strictObject({ depth: soulDepthSchema }).parse(event.payload);
+      next.state = { ...next.state, ageingEnquiry: { ...enquiry, style: depth } };
+      return restyleAgeingReply(next, ageing, signal);
+    }
+    throw new SoulError("ACTION_NOT_ALLOWED", "This ageing-well action is not available.", 403);
+  }
+  if (record.state.villageEnquiry && action.kind === "submit_feedback") {
+    const { rating } = z.strictObject({ rating: villageFeedbackSchema }).parse(event.payload);
+    const previous = doc.blocks.find((block) => block.type === "village_enquiry");
+    if (!previous || previous.props.feedbackActionId !== action.id)
+      throw new SoulError("ACTION_NOT_ALLOWED", "This feedback is no longer available.", 403);
+    const reply = doc.blocks.find((block) => block.type === "companion_message");
+    return composeVillage({
+      ...record,
+      view: { ...record.view, document: { ...doc, revision: doc.revision + 1 } },
+    }, previous.props.activity, reply?.props.text, rating, previous.props.protocol);
+  }
+  if (record.state.villageEnquiry && (action.kind === "steer_village" || action.kind === "free_text")) {
+    const state = record.state;
+    if (state.stopped || state.urgent)
+      throw new SoulError("ACTION_NOT_ALLOWED", "This enquiry cannot be changed.", 403);
+    const nudge = action.kind === "steer_village" ? villageNudgeSchema.parse(event.payload) : undefined;
+    const updated = action.kind === "free_text" ? applySelection(state, "free_text", event.payload) : state;
+    // A focus edit is also user-authored text and must go through the existing urgent signal guard.
+    const guarded = nudge?.kind === "focus" ? applySelection(state, "free_text", { text: nudge.value }) : updated;
+    const next = {
+      state: guarded,
+      view: { ...record.view, document: { ...doc, revision: doc.revision + 1 } },
+    };
+    if (guarded.urgent) return compose(owner, doc.applicationId, next);
+    if (research && action.kind === "free_text") {
+      const result = await composeCareResearch(next, research);
+      if (result) return result;
+    }
+    let reply: string | undefined;
+    let activity: z.infer<typeof villageActivitySchema> = "clarified";
+    try {
+      const correction = action.kind === "free_text" ? readVillageFocusCorrection(guarded.input) : undefined;
+      const topic = action.kind === "free_text" && !correction ? readVillageQuestionTopic(guarded.input) : undefined;
+      const command = nudge ?? (correction ? { kind: "focus", value: correction } : topic ? { kind: "topic", value: topic } : undefined);
+      activity = topic ? "answered-energy" : command?.kind ?? "clarified";
+      if (command) {
+        next.state = { ...guarded, villageEnquiry: applyVillageNudge(state.villageEnquiry!, command) };
+
+      } else {
+        reply = "What part of that would you like to explore? If it changes what matters most, you can update the focus.";
+      }
+    } catch (error) {
+      if (error instanceof RangeError) throw new SoulError("ACTION_NOT_ALLOWED", error.message, 403);
+      throw error;
+    }
+    const previous = doc.blocks.find((block) => block.type === "village_enquiry");
+    return composeVillage(next, activity, reply, undefined, previous?.props.protocol);
+  }
+  if (action.kind === "select_proposal") {
+    z.strictObject({}).parse(event.payload);
+    const scope = record.state.uc00;
+    const proposal = scope?.liveContext?.proposals.find(
+      (item) => item.id === action.id,
+    );
+    if (
+      !proposal ||
+      !scope?.dialogue ||
+      record.state.stopped ||
+      record.state.urgent
+    ) {
+      throw new SoulError(
+        "ACTION_NOT_ALLOWED",
+        "This proposal is not offered.",
+        403,
+      );
+    }
+    return composeLiveTurn(
+      {
+        state: {
+          ...record.state,
+          uc00: {
+            ...scope,
+            dialogue: [
+              ...scope.dialogue,
+              { role: "user" as const, content: proposal.label },
+            ].slice(-8),
+          },
+        },
+        view: {
+          ...record.view,
+          document: { ...doc, revision: doc.revision + 1 },
+        },
+      },
+      proposal,
+    );
+  }
   if (action.kind === "select_direction") {
     const { choiceId } = z
       .strictObject({ choiceId: soulDirectionSchema })
@@ -144,8 +447,21 @@ export async function advanceRecord(
       );
   }
   const state = applySelection(record.state, action.kind, event.payload);
+  if (state.uc00?.dialogue && action.kind === "select_direction") {
+    const spectrum = doc.blocks.find(
+      (block) => block.type === "choice_spectrum",
+    );
+    const choice = spectrum?.props.choices.find(
+      (candidate) => candidate.id === state.direction,
+    );
+    if (choice)
+      state.uc00.dialogue = [
+        ...state.uc00.dialogue,
+        { role: "user" as const, content: choice.title },
+      ].slice(-8);
+  }
   return compose(owner, doc.applicationId, {
     state,
     view: { ...record.view, document: { ...doc, revision: doc.revision + 1 } },
-  });
+  }, action.kind === "free_text" ? research : undefined);
 }

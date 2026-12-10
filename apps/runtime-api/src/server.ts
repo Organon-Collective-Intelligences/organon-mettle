@@ -14,8 +14,11 @@ import {
 } from "./auth.ts";
 import { transaction } from "./db.ts";
 import { registerLearning } from "./learning/routes.ts";
+import { registerLearningOperations } from "./learning/operations.ts";
+import { registerLearningRoster } from "./learning/roster.ts";
 import { createLearningStore } from "./learning/store.ts";
 import { demoSource } from "./learning/source.ts";
+import { careRolePlaySource } from "./learning/care-role-play.ts";
 import { createModelProvider, referenceProvider } from "./learning/provider.ts";
 import type { LearningProvider } from "./learning/provider.ts";
 import { createOpenAIProvider } from "./learning/openai.ts";
@@ -103,13 +106,22 @@ export async function createServer() {
       apiKey: process.env.LEARNING_PRIVATE_API_KEY,
       region: process.env.LEARNING_PRIVATE_REGION ?? "",
     });
+  registerLearningOperations(app, {
+    authenticate: async (request) => requireAuth(await authenticate(request)),
+    serverProviders: Object.keys(providers),
+    personalProviders: personalLearningProviders.list,
+    soulEnabled: config.local,
+  });
+  registerLearningRoster(app, async (request) => requireAuth(await authenticate(request)));
   await app.register(async (learning) =>
     registerLearning(learning, {
       authenticate: async (request) => requireAuth(await authenticate(request)),
       csrf: requireCsrf,
       store: createLearningStore(transaction),
-      sources: [demoSource],
+      sources: [demoSource, careRolePlaySource],
       demoEnabled: config.local,
+      liveRolePlay: config.local && process.env.LEARNING_ROLEPLAY_LIVE === "1" &&
+        /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/.test(process.env.LEARNING_PRIVATE_BASE_URL ?? ""),
       providers,
       personalProviders: personalLearningProviders,
     }),

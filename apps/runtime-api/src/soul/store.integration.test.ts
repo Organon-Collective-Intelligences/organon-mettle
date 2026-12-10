@@ -4,6 +4,7 @@ import pg from "pg";
 import Fastify from "fastify";
 import type { FastifyInstance } from "fastify";
 import { createSoulStore } from "./store.ts";
+import { fixtureAgeingDependencies } from "./ageing-fixture.ts";
 import { registerSoul } from "./routes.ts";
 import type { SoulSessionView } from "@organon/experience-contracts";
 describe.skipIf(process.env.SOUL_DATABASE_TESTS !== "1")(
@@ -13,6 +14,9 @@ describe.skipIf(process.env.SOUL_DATABASE_TESTS !== "1")(
       pool: pg.Pool,
       store: ReturnType<typeof createSoulStore>,
       app: ReturnType<typeof Fastify>;
+    let replica: ReturnType<typeof createSoulStore>;
+    let holdDraft: (() => Promise<void>) | undefined;
+    let calls = 0;
     const owner = randomUUID(),
       other = randomUUID();
     beforeAll(async () => {
@@ -34,7 +38,7 @@ describe.skipIf(process.env.SOUL_DATABASE_TESTS !== "1")(
         "INSERT INTO accounts.people(id,issuer,subject,email,display_name) VALUES($1::uuid,'soul-test',$1::uuid::text,$3,'Fictional'),($2::uuid,'soul-test',$2::uuid::text,$4,'Fictional')",
         [owner, other, `${owner}@example.test`, `${other}@example.test`],
       );
-      store = createSoulStore(async (context, work) => {
+      const transaction: Parameters<typeof createSoulStore>[0] = async (context, work) => {
         const db = await pool.connect();
         try {
           await db.query("BEGIN");
@@ -50,6 +54,15 @@ describe.skipIf(process.env.SOUL_DATABASE_TESTS !== "1")(
         } finally {
           db.release();
         }
+      };
+      replica = createSoulStore(transaction, undefined, fixtureAgeingDependencies);
+      store = createSoulStore(transaction, undefined, {
+        ...fixtureAgeingDependencies,
+        async model(stage, task, input, route, signal) {
+          calls++;
+          if (stage === "draft" && holdDraft) await holdDraft();
+          return fixtureAgeingDependencies.model(stage, task, input, route, signal);
+        },
       });
       app = Fastify();
       await app.register(async (child: FastifyInstance) =>
@@ -186,6 +199,71 @@ describe.skipIf(process.env.SOUL_DATABASE_TESTS !== "1")(
           eventId: randomUUID(),
         }),
       ).rejects.toMatchObject({ code: "STALE_REVISION" });
+    });
+    it("coalesces ageing-well requests and rejects a late reply after a stop", async () => {
+      const request = randomUUID();
+      const open = () => store.start(owner, "care-studio", "I want to plan ahead.", request, true, "ageing-v1");
+      const before = calls;
+      const [first, replay] = await Promise.all([open(), open()]);
+      expect(first.id).toBe(replay.id);
+      expect([first, replay].filter((item) => item.idempotentReplay)).toHaveLength(1);
+      expect(calls - before).toBe(6);
+      const eventBase = {
+        schema: "organon.experience-event/v1" as const,
+        experienceId: first.id,
+        revision: first.document.revision,
+        payload: {},
+      };
+      const action = (kind: string) => first.document.allowedActions.find((item) => item.kind === kind)!.id;
+      let markEntered!: () => void;
+      let releaseDraft!: () => void;
+      const entered = new Promise<void>((resolve) => { markEntered = resolve; });
+      const release = new Promise<void>((resolve) => { releaseDraft = resolve; });
+      holdDraft = async () => { markEntered(); await release; };
+      const selection = { ...eventBase, actionId: action("select_proposal"), eventId: randomUUID() };
+      const slow = store.event(owner, "care-studio", first.id, selection);
+      const rejected = expect(slow).rejects.toMatchObject({ code: "STALE_REVISION" });
+      try {
+        await entered;
+        expect((await store.get(owner, "care-studio", first.id)).document.revision).toBe(eventBase.revision);
+        await expect(replica.event(owner, "care-studio", first.id, selection))
+          .rejects.toMatchObject({ code: "TURN_IN_PROGRESS" });
+        const stopped = await replica.event(owner, "care-studio", first.id, {
+          ...eventBase, actionId: action("ask_to_stop"), eventId: randomUUID(),
+        });
+        expect(stopped.decision.status).toBe("stopped");
+        await expect(store.get(other, "care-studio", first.id)).rejects.toMatchObject({ statusCode: 404 });
+      } finally {
+        holdDraft = undefined;
+        releaseDraft();
+        await rejected;
+      }
+    });
+    it("links feedback to the reviewed revision and removes it with the session", async () => {
+      const session = await store.start(owner, "care-studio", "What is daily life like in a longevity village?", randomUUID(), true, "village-v1");
+      const eventId = randomUUID();
+      const event = {
+        schema: "organon.experience-event/v1" as const,
+        experienceId: session.id,
+        revision: session.document.revision,
+        actionId: session.document.allowedActions.find((action) => action.kind === "submit_feedback")!.id,
+        eventId,
+        payload: { rating: "missed-question" },
+      };
+      await expect(store.event(other, "care-studio", session.id, event)).rejects.toMatchObject({ statusCode: 404 });
+      const rated = await store.event(owner, "care-studio", session.id, event);
+      expect(rated.document.allowedActions.some((action) => action.kind === "submit_feedback")).toBe(false);
+      expect((await store.event(owner, "care-studio", session.id, event)).idempotentReplay).toBe(true);
+      const trace = await admin.query("SELECT trace FROM soul.events WHERE event_id=$1", [eventId]);
+      expect(trace.rows).toHaveLength(1);
+      expect(trace.rows[0].trace).toMatchObject({
+        reviewedRevision: 1, feedback: "missed-question", activity: "opened",
+        protocol: { schema: "organon.judgement-protocol/v1", replyRevision: 1 },
+      });
+      expect(trace.rows[0].trace.protocol.stages).toHaveLength(13);
+      expect(JSON.stringify(trace.rows[0].trace)).not.toContain("What is daily life");
+      await store.remove(owner, "care-studio", session.id);
+      expect((await admin.query("SELECT 1 FROM soul.events WHERE event_id=$1", [eventId])).rowCount).toBe(0);
     });
     it("runs API stop, expiry and deletion without durable memory", async () => {
       const s = await store.start(
