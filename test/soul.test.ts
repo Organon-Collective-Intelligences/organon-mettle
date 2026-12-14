@@ -29,6 +29,7 @@ import {
   soulDepthSchema as canonicalDepthSchema,
 } from "@organon/judgement-soul/contracts";
 const owner = randomUUID();
+const unavailableModel = { model: async () => undefined, read: async () => undefined };
 const context = {
   actorId: owner,
   tenantId: `personal:${owner}`,
@@ -41,7 +42,7 @@ describe("Soul, runtime and Composer", () => {
     "I’m 49 and live in Forfar. I want to live well as I age. From 55, I’d like to explore whether a village could be an option, alongside staying in my current home. I have a private pension I could consider using. What could I help shape in a village here?",
     "I am 49 looking to live well as I age. 55 care villages come a possibilty and I have a private pension I could start to use and my existing home. I live in Forfar",
   ])("offers the local demo in the live reply for a Forfar opening", async (input) => {
-    const record = await startRecord(owner, "care-studio", input, true, "village-v1");
+    const record = await startRecord(owner, "care-studio", input, true, undefined, undefined, unavailableModel);
     expect(record.view.decision).toMatchObject({ status: "ready", mode: "live-conversation" });
     expect(record.view.document.blocks).toContainEqual({
       id: "turn-reply", type: "companion_message", props: {
@@ -49,19 +50,19 @@ describe("Soul, runtime and Composer", () => {
       },
     });
     expect(record.view.document.allowedActions.some(({ kind }) => kind === "free_text")).toBe(true);
-    expect(record.state.uc00?.dialogue?.[0]?.content).toBe(input);
+    expect(record.state.ageingEnquiry?.opening).toBe(input);
   });
 
   it("offers the demo when Forfar comes up in a later live turn", async () => {
-    const first = await startRecord(owner, "care-studio", "Show me Toun Organage.", true, "village-v1");
+    const first = await startRecord(owner, "care-studio", "I’d like to keep doing things with other people.", true, undefined, undefined, unavailableModel);
     const action = first.view.document.allowedActions.find(({ kind }) => kind === "free_text")!;
     const next = await advanceRecord(owner, first, {
       schema: "organon.experience-event/v1",
       experienceId: first.view.id, revision: 1, actionId: action.id, eventId: randomUUID(),
       payload: { text: "Could I help shape the village in Forfar?" },
-    });
+    }, undefined, unavailableModel);
     expect(next.view.document.blocks.find((block) => block.type === "companion_message")?.props.journey).toBe("toun-organage-forfar");
-    expect(next.state.uc00?.dialogue?.map(({ role }) => role)).toEqual(["user", "assistant", "user", "assistant"]);
+    expect(next.state.ageingEnquiry?.history).toContainEqual({ kind: "message", text: "Could I help shape the village in Forfar?" });
   });
   it("re-exports the standalone Soul contracts without duplicating schemas", () => {
     expect(soulDirectionSchema).toBe(canonicalDirectionSchema);

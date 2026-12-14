@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { ageingModelRouteSchema, judgementProtocolSchema, soulDepthSchema, soulDirectionSchema } from "@organon/judgement-soul/contracts";
+import { ageingFrameworkSchema } from "@organon/judgement-soul";
+import { ageingModelRouteSchema, emergentFrameworkSchema, judgementProtocolSchema, soulDepthSchema, soulDirectionSchema } from "@organon/judgement-soul/contracts";
 export {
   soulDirectionSchema,
   soulDepthSchema,
@@ -29,6 +30,7 @@ export const experienceActionSchema = z.discriminatedUnion("kind", [
   z.strictObject({ ...actionBase, kind: z.literal("free_text") }),
   z.strictObject({ ...actionBase, kind: z.literal("steer_village") }),
   z.strictObject({ ...actionBase, kind: z.literal("select_proposal") }),
+  z.strictObject({ ...actionBase, kind: z.literal("select_pathway") }),
   z.strictObject({ ...actionBase, kind: z.literal("confirm_priority") }),
   z.strictObject({ ...actionBase, kind: z.literal("ask_to_stop") }),
   z.strictObject({ ...actionBase, kind: z.literal("change_direction") }),
@@ -44,6 +46,32 @@ export const villageActivitySchema = z.enum([
 ]);
 export const villageFeedbackSchema = z.enum(["useful", "missed-question"]);
 export const experienceBlockSchema = z.discriminatedUnion("type", [
+  z.strictObject({ id: short, type: z.literal("framework_explorer"), props: emergentFrameworkSchema }),
+  z.strictObject({
+    id: short,
+    type: z.literal("pathway_spectrum"),
+    props: z.strictObject({
+      choices: z.array(z.strictObject({
+        actionId: z.uuid(),
+        label: z.string().trim().min(1).max(100),
+        enquiry: z.string().trim().min(1).max(320),
+        sectionIds: z.array(z.string().trim().min(1).max(64)).min(1).max(64),
+      })).min(1).max(5),
+    }),
+  }),
+  z.strictObject({
+    id: short,
+    type: z.literal("ageing_framework"),
+    props: z.strictObject({
+      systemPrompt: text,
+      frameworkTask: text,
+      framework: ageingFrameworkSchema.optional(),
+      model: short.optional(),
+      fixture: z.literal(true).optional(),
+      fallbackReply: z.boolean(),
+      failure: text.optional(),
+    }),
+  }),
   z.strictObject({ id: short, type: z.literal("judgement_protocol"), props: judgementProtocolSchema }),
   z.strictObject({
     id: short,
@@ -177,6 +205,19 @@ export const experienceDocumentSchema = z
         message: "Experience IDs must be unique.",
       });
     for (const block of doc.blocks) {
+      if (block.type === "pathway_spectrum") {
+        const frameworks = doc.blocks.filter((item) => item.type === "framework_explorer");
+        const framework = frameworks[0]?.props;
+        const choices = block.props.choices;
+        const sections = new Set(framework?.sections.map(({ id }) => id));
+        const actions = new Set(doc.allowedActions.filter(({ kind }) => kind === "select_pathway").map(({ id }) => id));
+        if (frameworks.length !== 1 || doc.blocks.filter((item) => item.type === "pathway_spectrum").length !== 1 ||
+            new Set(choices.map(({ actionId }) => actionId)).size !== choices.length ||
+            actions.size !== choices.length || choices.some(({ actionId, sectionIds }) =>
+              !actions.has(actionId) || new Set(sectionIds).size !== sectionIds.length || sectionIds.some((id) => !sections.has(id)))) {
+          context.addIssue({ code: "custom", message: "Pathways require matching actions and valid framework section references." });
+        }
+      }
       const protocol = block.type === "judgement_protocol" ? block.props
         : block.type === "village_enquiry" ? block.props.protocol : undefined;
       if (protocol && protocol.replyRevision > doc.revision)
@@ -245,6 +286,9 @@ export const experienceDocumentSchema = z
           code: "custom",
           message: "Choice blocks require matching allowed actions.",
         });
+    }
+    if (doc.allowedActions.some(({ kind }) => kind === "select_pathway") && !doc.blocks.some(({ type }) => type === "pathway_spectrum")) {
+      context.addIssue({ code: "custom", message: "A pathway action must have a matching spectrum." });
     }
   });
 export const experienceEventSchema = z.strictObject({

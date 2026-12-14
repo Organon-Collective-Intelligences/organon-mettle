@@ -10,6 +10,8 @@ import type {
   ExperienceIntent,
 } from "@organon/judgement-soul";
 import { createExperienceIntent } from "@organon/judgement-soul";
+import { emergentJudgementSchema } from "@organon/judgement-soul/contracts";
+import type { EmergentFramework, EmergentJudgement } from "@organon/judgement-soul/contracts";
 import type { CapabilityResult } from "@organon/runtime";
 export const componentManifest = {
   version: "1",
@@ -21,6 +23,8 @@ export const componentManifest = {
     "priority_editor",
     "village_scenario",
     "source_results",
+    "framework_explorer",
+    "pathway_spectrum",
   ],
   accessibility: { keyboard: true, reducedMotion: true, textAlternative: true },
 } as const;
@@ -214,6 +218,35 @@ export function composeExperience(
     revision: input.revision,
     blocks,
     allowedActions: actions,
+  });
+}
+
+export function composeEmergentExperience(
+  previous: ExperienceDocument,
+  outcome: { framework: EmergentFramework; judgement: EmergentJudgement } |
+    { reply: string; results?: readonly CapabilityResult[]; stopped?: boolean },
+): ExperienceDocument {
+  const judgement = "judgement" in outcome ? emergentJudgementSchema.parse(outcome.judgement) : undefined;
+  const choices = (judgement?.pathways ?? []).map((pathway) => ({ ...pathway, actionId: randomUUID() }));
+  const reply = "reply" in outcome ? outcome.reply : judgement!.reply;
+  return experienceDocumentSchema.parse({
+    ...previous,
+    blocks: [
+      { id: "turn-reply", type: "companion_message", props: { text: reply } },
+      ...("framework" in outcome ? [{ id: "turn-framework", type: "framework_explorer", props: outcome.framework }] : []),
+      ...(choices.length ? [{ id: "turn-pathways", type: "pathway_spectrum", props: { choices } }] : []),
+      ...("results" in outcome ? (outcome.results ?? []).flatMap((result, index) => [
+        { id: `result-${index}`, type: "response_text", props: { text: result.text, uncertainty: result.uncertainty, sourceRefs: result.sourceRefs } },
+        ...(result.sources?.length ? [{ id: `sources-${index}`, type: "source_results",
+          props: { kind: "evidence", text: "Sources for this result", sources: result.sources } }] : []),
+      ]) : []),
+    ],
+    allowedActions: [
+      ...choices.map(({ actionId }) => ({ id: actionId, kind: "select_pathway" })),
+      ...("stopped" in outcome && outcome.stopped ? [] : [
+        { id: randomUUID(), kind: "free_text" }, { id: randomUUID(), kind: "ask_to_stop" },
+      ]),
+    ],
   });
 }
 

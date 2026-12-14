@@ -4,6 +4,10 @@ import type { Capability } from "@organon/runtime";
 export const linkExtraction: Capability = {
   name: "links.extract",
   sideEffect: false,
+  discovery: {
+    kind: "tool",
+    description: "Extract and deduplicate literal HTTP and HTTPS links from supplied text. Returns links present in the text without fetching them.",
+  },
   input: z.strictObject({
     topic: z.string().min(1).max(2000),
     priority: z.string().optional(),

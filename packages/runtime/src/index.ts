@@ -1,6 +1,5 @@
 import { Annotation, StateGraph, START, END } from "@langchain/langgraph";
 import { z } from "zod";
-import type { EnquiryPlan } from "@organon/judgement-soul";
 export interface RuntimeContext {
   actorId: string;
   tenantId: string;
@@ -10,6 +9,9 @@ export interface RuntimeContext {
   approvedCapabilities?: readonly string[];
   signal?: AbortSignal;
   timeoutMs?: number;
+}
+export interface CapabilityContext extends RuntimeContext {
+  dependencyResults?: readonly { capability: string; result: CapabilityResult }[];
 }
 export interface CapabilityResult {
   status: "complete" | "unavailable";
@@ -23,7 +25,8 @@ export interface Capability {
   name: string;
   sideEffect: boolean;
   input: z.ZodType;
-  execute(input: unknown, context: RuntimeContext): Promise<CapabilityResult>;
+  discovery?: { kind: "agent" | "tool"; description: string; acceptsDependencies?: boolean };
+  execute(input: unknown, context: CapabilityContext): Promise<CapabilityResult>;
 }
 export class CapabilityRegistry {
   private entries = new Map<string, Capability>();
@@ -39,8 +42,15 @@ export class CapabilityRegistry {
   names() {
     return [...this.entries.keys()];
   }
+  catalogue() {
+    return [...this.entries.values()].flatMap(({ name, sideEffect, input, discovery }) => discovery ? [{
+      name, kind: discovery.kind, description: discovery.description, sideEffect,
+      acceptsDependencies: discovery.acceptsDependencies === true,
+      inputSchema: z.toJSONSchema(input, { io: "input" }),
+    }] : []);
+  }
 }
-async function abortable<T>(
+export async function abortable<T>(
   work: () => Promise<T>,
   signal: AbortSignal,
 ): Promise<T> {
@@ -56,8 +66,14 @@ async function abortable<T>(
     signal.removeEventListener("abort", listener);
   }
 }
-export async function executeEnquiry(
-  plan: EnquiryPlan,
+
+interface RuntimeEnquiryPlan {
+  requiresHumanApproval: boolean;
+  steps: readonly { capability: string; inputs: unknown; dependsOn?: readonly number[] }[];
+}
+
+export async function executeEnquiry<Plan extends RuntimeEnquiryPlan>(
+  plan: Plan,
   registry: CapabilityRegistry,
   context: RuntimeContext,
 ): Promise<CapabilityResult[]> {
@@ -124,11 +140,26 @@ export async function executeEnquiry(
         !context.approvedCapabilities?.includes(step.capability)
       )
         throw new Error("This capability requires human approval.");
+      const dependencies = step.dependsOn ?? [];
+      if (dependencies.length && (!capability.discovery?.acceptsDependencies ||
+          dependencies.some((index) => !Number.isInteger(index) || index < 0 || index >= state.index))) {
+        throw new Error("Invalid capability dependencies.");
+      }
+      const dependencyResults = dependencies.map((index) => ({
+        capability: plan.steps[index]!.capability,
+        result: structuredClone(state.results[index]!),
+      }));
+      if (dependencyResults.some(({ result }) => result.status === "unavailable")) {
+        const skipped: CapabilityResult = {
+          status: "unavailable", text: "A required capability did not produce a result.", sourceRefs: [], uncertainty: [],
+        };
+        return { index: state.index + 1, results: [...state.results, skipped] };
+      }
       const input = capability.input.parse(step.inputs);
       const output = resultSchema.parse(
         await abortable(() => {
           signal.throwIfAborted();
-          return capability.execute(input, { ...context, signal });
+          return capability.execute(input, { ...context, signal, dependencyResults: dependencies.length ? dependencyResults : undefined });
         }, signal),
       );
       signal.throwIfAborted();
@@ -154,11 +185,13 @@ export function createReferenceCapabilities() {
     name: string,
     text: string,
     status: "complete" | "unavailable" = "complete",
+    description?: string,
   ) =>
     registry.register({
       name,
       sideEffect: false,
       input,
+      ...(description ? { discovery: { kind: "agent", description } } : {}),
       async execute() {
         return {
           status,
@@ -176,6 +209,8 @@ export function createReferenceCapabilities() {
   add(
     "conversation.listen",
     "We can take this at your pace. What would you most like me to hear or understand about this moment?",
+    "complete",
+    "Offer a prepared listening question that lets the person say more at their own pace.",
   );
   add(
     "knowledge.explain",
@@ -185,10 +220,14 @@ export function createReferenceCapabilities() {
   add(
     "reflection.options",
     "What is one small possibility you would like to explore, and what would make it worthwhile for you? We can consider it without deciding now.",
+    "complete",
+    "Offer a prepared reflection question about a manageable option and why it might matter.",
   );
   add(
     "support.options",
     "Is there someone you trust, a peer or an appropriate professional you would like to talk with? This demonstration does not contact anyone.",
+    "complete",
+    "Offer a prepared question about trusted human support. This capability does not contact anyone.",
   );
   return registry;
 }

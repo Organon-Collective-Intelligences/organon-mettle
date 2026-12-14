@@ -18,20 +18,25 @@ import {
   carePracticeNeedsHuman,
 } from "@organon/judgement-soul";
 import type { SoulState } from "@organon/judgement-soul";
+import type { EmergenceAdapter } from "@organon/judgement-soul/emergence";
 import { composeExperience, composeLiveExperience, composeVillageExperience } from "@organon/experience-composer";
 import { createReferenceCapabilities, executeEnquiry } from "@organon/runtime";
+import { runCapabilityAction } from "@organon/runtime/discovery";
+import type { CapabilityActionOptions, CapabilityDiscoveryModel } from "@organon/runtime/discovery";
 import { soulSessionViewSchema, villageActivitySchema, villageFeedbackSchema } from "@organon/experience-contracts";
 import type {
   ExperienceEvent,
   JudgementProtocol,
   SoulSessionView,
 } from "@organon/experience-contracts";
-import { registerUc00 } from "./uc00.ts";
-import { composeLiveTurn, isForfarVillageEnquiry } from "./live.ts";
+import { generateLiveJson, registerUc00 } from "./uc00.ts";
+import { composeLiveTurn } from "./live.ts";
 
 import { linkExtraction } from "./links.ts";
 import { researchRequest, type Research } from "../care-research/research.ts";
 import { composeAgeingTurn, restyleAgeingReply, type AgeingDependencies, type AgeingModelRoute } from "./ageing.ts";
+import { generateEmergentTurn, liveEmergenceAdapter, renderCapabilityResults, renderEmergentTurn } from "./emergence.ts";
+import type { EmergenceSession } from "./emergence.ts";
 
 export class SoulError extends Error {
   statusCode: number;
@@ -45,11 +50,41 @@ export class SoulError extends Error {
 export const digest = (value: unknown) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
 export interface SoulRecord {
-  state: SoulState;
+  state: SoulState & { emergence?: EmergenceSession };
   view: SoulSessionView;
+}
+export function usesCareConversation(
+  app: SoulSessionView["document"]["applicationId"],
+  live: true | undefined,
+  loop?: "village-v1" | "ageing-v1",
+) {
+  return app === "care-studio" && (loop === "ageing-v1" || Boolean(live && !loop));
+}
+
+export function continuesCareConversation(record: SoulRecord, event: ExperienceEvent) {
+  return record.view.document.applicationId === "care-studio" &&
+    Boolean(record.state.uc00?.dialogue) &&
+    record.view.document.allowedActions.some(({ id, kind }) => id === event.actionId && kind === "free_text");
 }
 const registry = registerUc00(createReferenceCapabilities()).register(linkExtraction);
 export const listSoulCapabilities = () => registry.names();
+
+const discoverWithMistral: CapabilityDiscoveryModel = async (_stage, prompt, input, signal) => {
+  if (process.env.SOUL_AGEING_ALLOW_PAID !== "1") throw new Error("Paid Soul model calls are disabled.");
+  return (await generateLiveJson(z.unknown(), prompt, input, signal, 1200, undefined, {
+    route: "mistral-eu",
+    model: process.env.SOUL_AGEING_MISTRAL_MODEL ?? "mistral-small-2603",
+    allowPaid: true,
+  }))?.value;
+};
+
+/** Server-side entry for authenticated emergent pathway selections and explicit action requests. */
+export function runSoulCapabilityAction(
+  options: Omit<CapabilityActionOptions, "registry" | "model"> & { model?: CapabilityDiscoveryModel },
+) {
+  return runCapabilityAction({ ...options, registry, model: options.model ?? discoverWithMistral });
+}
+
 function preparedExecution(origin: JudgementProtocol["execution"]["origin"]): JudgementProtocol["execution"] {
   return { modelCalls: 0, externalToolCalls: 0, context: "current-conversation", origin };
 }
@@ -235,6 +270,26 @@ async function compose(
     }),
   };
 }
+async function careTurn(
+  owner: string,
+  record: SoulRecord,
+  dependencies: AgeingDependencies,
+  selected?: NonNullable<SoulState["ageingEnquiry"]>["options"][number],
+  signal?: AbortSignal,
+) {
+  const practiceTopic = suggestCarePractice(record.state.input);
+  if (practiceTopic && carePracticeNeedsHuman(record.state.input))
+    return compose(owner, record.view.document.applicationId, record);
+  const next = await composeAgeingTurn(record, dependencies, selected, signal);
+  return {
+    ...next,
+    view: soulSessionViewSchema.parse({
+      ...next.view,
+      decision: { ...next.view.decision, practiceTopic },
+    }),
+  };
+}
+
 export async function startRecord(
   owner: string,
   applicationId: SoulSessionView["document"]["applicationId"],
@@ -245,17 +300,19 @@ export async function startRecord(
   ageing?: AgeingDependencies,
   modelRoute: AgeingModelRoute = "default",
   signal?: AbortSignal,
+  emergence: EmergenceAdapter = liveEmergenceAdapter,
 ): Promise<SoulRecord> {
   const id = randomUUID();
-  const villageEnquiry = judgementLoop === "village-v1" && applicationId === "care-studio" && !suggestCarePractice(input) &&
-    !(liveConversation && isForfarVillageEnquiry(input))
+  const useEmergence = process.env.SOUL_EMERGENCE_PREVIEW === "1" && applicationId === "care-studio" && liveConversation && !judgementLoop;
+  const useAgeing = !useEmergence && usesCareConversation(applicationId, liveConversation, judgementLoop) &&
+    Boolean(ageing || judgementLoop === "ageing-v1");
+  const villageEnquiry = !useAgeing && judgementLoop === "village-v1" && applicationId === "care-studio" && !suggestCarePractice(input)
     ? openVillageEnquiry(input)
     : undefined;
-  const useAgeing = judgementLoop === "ageing-v1" && applicationId === "care-studio";
   if (useAgeing && !ageing) throw new SoulError("AGEING_UNAVAILABLE", "Ageing-well exploration is unavailable.", 503);
   const record: SoulRecord = {
     state: {
-      ...observe(input, !useAgeing && !villageEnquiry && liveConversation),
+      ...observe(input, !useEmergence && !useAgeing && !villageEnquiry && liveConversation),
       ...(villageEnquiry ? { villageEnquiry } : {}),
       ...(useAgeing ? { ageingEnquiry: { modelRoute, opening: input, options: [] } } : {}),
     },
@@ -281,8 +338,11 @@ export async function startRecord(
       },
     },
   };
+  if (useEmergence && !record.state.urgent && !(suggestCarePractice(input) && carePracticeNeedsHuman(input))) {
+    return generateEmergentTurn(record, input, emergence, signal);
+  }
   if (useAgeing && !record.state.urgent)
-    return composeAgeingTurn(record, ageing!, undefined, signal);
+    return careTurn(owner, record, ageing!, undefined, signal);
   return compose(owner, applicationId, record, research);
 }
 export async function advanceRecord(
@@ -292,6 +352,8 @@ export async function advanceRecord(
   research?: Research,
   ageing?: AgeingDependencies,
   signal?: AbortSignal,
+  emergence: EmergenceAdapter = liveEmergenceAdapter,
+  discovery?: CapabilityDiscoveryModel,
 ): Promise<SoulRecord> {
   const doc = record.view.document;
   if (event.experienceId !== doc.experienceId)
@@ -313,6 +375,66 @@ export async function advanceRecord(
       "This action is not offered.",
       403,
     );
+  if (record.state.emergence) {
+    const next: SoulRecord = { ...record, view: { ...record.view, document: { ...doc, revision: doc.revision + 1 } } };
+    if (action.kind === "ask_to_stop" || action.kind === "free_text") {
+      const { emergence: history, ...state } = record.state;
+      const updated = applySelection(state, action.kind, event.payload);
+      next.state = updated;
+      if (updated.stopped || updated.urgent || (suggestCarePractice(updated.input) && carePracticeNeedsHuman(updated.input))) {
+        return compose(owner, doc.applicationId, next);
+      }
+      next.state.emergence = history;
+      return generateEmergentTurn(next, updated.input, emergence, signal);
+    }
+    if (action.kind === "select_pathway") {
+      z.strictObject({}).parse(event.payload);
+      const framework = doc.blocks.find((item) => item.type === "framework_explorer")?.props;
+      const choices = doc.blocks.find((item) => item.type === "pathway_spectrum")?.props.choices ?? [];
+      const reply = doc.blocks.find((item) => item.type === "companion_message")?.props.text;
+      const pathwayIndex = choices.findIndex(({ actionId }) => actionId === action.id);
+      if (!framework || !reply || pathwayIndex < 0 || record.state.urgent || record.state.stopped) {
+        throw new SoulError("ACTION_NOT_ALLOWED", "This pathway is no longer offered.", 403);
+      }
+      const enquiry = choices[pathwayIndex]!.enquiry;
+      const outcome = await runSoulCapabilityAction({
+        action: { kind: "select-pathway", pathwayIndex },
+        releasedTurn: { status: "released", framework, judgement: {
+          schema: "organon.emergent-judgement/v1", reply,
+          pathways: choices.map(({ label, enquiry, sectionIds }) => ({ label, enquiry, sectionIds })),
+        } },
+        context: { actorId: owner, tenantId: `personal:${owner}`, applicationId: doc.applicationId, runId: event.eventId,
+          grants: ["links.extract"], timeoutMs: 12_000, signal },
+        model: discovery,
+      });
+      if (outcome.status === "executed") return renderCapabilityResults(next, enquiry, outcome.results);
+      if (outcome.status === "blocked") {
+        const issue = outcome.issues[0]!;
+        const message = issue.status === "missing" ? `No matching capability is available for this requirement: ${issue.requirement}`
+          : issue.status === "needs-input" ? issue.detail ?? "More information is needed for this option."
+            : "This option requires access or approval that is unavailable in this conversation.";
+        return renderEmergentTurn(next, enquiry, { reply: message }, "unavailable");
+      }
+      return generateEmergentTurn(next, enquiry, emergence, signal);
+    }
+    throw new SoulError("ACTION_NOT_ALLOWED", "This action is not offered for the current enquiry.", 403);
+  }
+  if (ageing && !record.state.ageingEnquiry && continuesCareConversation(record, event)) {
+    const state = applySelection(record.state, "free_text", event.payload);
+    const next = { state, view: { ...record.view, document: { ...doc, revision: doc.revision + 1 } } };
+    if (state.urgent || state.stopped) return compose(owner, doc.applicationId, next);
+    next.state = {
+      ...state,
+      ageingEnquiry: {
+        opening: state.input, options: [], modelRoute: "default",
+        history: record.state.uc00?.dialogue
+          ?.filter(({ role }) => role === "user")
+          .map(({ content }) => ({ kind: "message" as const, text: content }))
+          .slice(-6),
+      },
+    };
+    return careTurn(owner, next, ageing, undefined, signal);
+  }
   if (record.state.ageingEnquiry) {
     const enquiry = record.state.ageingEnquiry;
     const next: SoulRecord = {
@@ -328,7 +450,7 @@ export async function advanceRecord(
           ...enquiry,
           history: [...(enquiry.history ?? []), { kind: "message" as const, text: next.state.input }].slice(-6),
         };
-        return composeAgeingTurn(next, ageing, undefined, signal);
+        return careTurn(owner, next, ageing, undefined, signal);
       }
     }
     if (ageing && action.kind === "select_proposal") {
@@ -339,7 +461,7 @@ export async function advanceRecord(
           ...enquiry,
           history: [...(enquiry.history ?? []), { kind: "selected-enquiry" as const, text: selected.enquiry }].slice(-6),
         } };
-        return composeAgeingTurn(next, ageing, selected, signal);
+        return careTurn(owner, next, ageing, selected, signal);
       }
     }
     if (ageing && action.kind === "set_depth") {

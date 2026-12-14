@@ -5,12 +5,13 @@ import type {
   SoulSessionView,
 } from "@organon/experience-contracts";
 import { soulSessionViewSchema, villageFeedbackSchema } from "@organon/experience-contracts";
-import { startRecord, advanceRecord, digest, SoulError } from "./service.ts";
+import { startRecord, advanceRecord, digest, SoulError, usesCareConversation, continuesCareConversation } from "./service.ts";
 import type { SoulRecord } from "./service.ts";
 import { researchWithDb } from "../care-research/research.ts";
 import type { Research } from "../care-research/research.ts";
 import { fixtureAgeingDependencies } from "./ageing-fixture.ts";
 import { liveAgeingDependencies, type AgeingDependencies, type AgeingModelRoute } from "./ageing.ts";
+import { createLocalAgeingResearch, retrieveAgeingPages } from "../care-research/ageing-evidence.ts";
 type Transaction = <T>(
   context: Context,
   work: (db: DB) => Promise<T>,
@@ -40,6 +41,14 @@ export function createSoulStore(
   ageing: AgeingDependencies = process.env.SOUL_AGEING_FIXTURE === "1"
     ? fixtureAgeingDependencies : liveAgeingDependencies,
 ): SoulStore {
+  function ageingWithResearch(context: Context): AgeingDependencies {
+    if (ageing.fixture || ageing.researchLocal) return ageing;
+    return {
+      ...ageing,
+      researchLocal: createLocalAgeingResearch((area, query) =>
+        transaction(context, (db) => retrieveAgeingPages(db, area, query))),
+    };
+  }
   async function row(db: DB, app: string, id: string) {
     const record = (
       await db.query(
@@ -256,7 +265,7 @@ export function createSoulStore(
         ...(modelRoute ? { modelRoute } : {}),
       });
       const context = { actor: owner };
-      if (judgementLoop === "ageing-v1" && app === "care-studio") {
+      if (usesCareConversation(app, liveConversation, judgementLoop)) {
         const key = `start:${requestId}`;
         return once(`${owner}:${key}`, hash, undefined, async (signal) => {
           const prepared = await transaction(context, async (db) => {
@@ -266,7 +275,7 @@ export function createSoulStore(
           if (prepared.replay) return prepared.replay;
           const lease = prepared.lease!;
           try {
-            const record = await startRecord(owner, app, input, liveConversation, judgementLoop, undefined, ageing, modelRoute, signal);
+            const record = await startRecord(owner, app, input, liveConversation, judgementLoop, undefined, ageingWithResearch(context), modelRoute, signal);
             return await transaction(context, async (db) => {
               const replay = await checkStart(db, owner, app, requestId, hash);
               await finishLease(db, owner, key, lease);
@@ -297,12 +306,12 @@ export function createSoulStore(
         const record = await row(db, app, id);
         const replay = await checkEvent(db, id, event, hash);
         if (replay) return { view: replay };
-        if (record.state.ageingEnquiry) return { record };
+        if (record.state.emergence || record.state.ageingEnquiry || continuesCareConversation(record, event)) return { record };
         const next = await advanceRecord(owner, record, event, researchFactory(db));
         return { view: await saveEvent(db, owner, app, id, event, hash, record, next) };
       });
       if (initial.view) return initial.view;
-      const key = `event:${id}:${event.eventId}`;
+      const key = initial.record.state.emergence ? `event:${id}:revision:${event.revision}` : `event:${id}:${event.eventId}`;
       return once(`${owner}:${key}`, hash, id, async (signal) => {
         const prepared = await transaction(context, async (db) => {
           const current = await row(db, app, id);
@@ -316,7 +325,7 @@ export function createSoulStore(
         const { current: record, lease } = prepared;
         if (!record || !lease) throw new Error("Prepared ageing-well turn is incomplete.");
         try {
-          const next = await advanceRecord(owner, record, event, undefined, ageing, signal);
+          const next = await advanceRecord(owner, record, event, undefined, ageingWithResearch(context), signal);
           const view = await transaction(context, async (db) => {
             const current = await row(db, app, id);
             const replay = await checkEvent(db, id, event, hash);

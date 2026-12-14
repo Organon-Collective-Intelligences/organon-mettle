@@ -45,53 +45,6 @@ function verbatimClaims(input: string) {
     }));
 }
 
-export function isForfarVillageEnquiry(input: string) {
-  return /\btoun\s+organage\b/i.test(input) || (
-    /\bforfar\b/i.test(input) && /\bvillages?\b/i.test(input) &&
-    /\b(?:age|ageing|older|55|longevity|care|retirement|shape|design)\b/i.test(input)
-  );
-}
-
-function composeForfarTurn(record: SoulRecord): SoulRecord {
-  const reply = "If you’re weighing up staying in your home or moving later, you can explore one local idea now. Toun Organage is an illustrative village at Gowanbank, Forfar. In the demo, you can try ideas for a home, a shared greenhouse or a natural swimming pool. Would you like to open the demo or keep talking here about what matters to you?";
-  const { state, view } = record;
-  const scope = state.uc00!;
-  const entries = collectContext(
-    scope.liveContext?.entries ?? [],
-    verbatimClaims(state.input),
-    state.input,
-    view.document.revision,
-    randomUUID,
-  );
-  const protocol = createJudgementProtocol(view.document.revision, {
-    modelCalls: 0,
-    externalToolCalls: 0,
-    context: "current-conversation",
-    origin: "local-policy",
-  }, {
-    contextualise: { status: "used", detail: "Matched the current village enquiry to the Forfar demo." },
-    purpose: { status: "used", detail: "Offered a demo while keeping the conversation open." },
-  });
-  return {
-    state: {
-      ...state,
-      offeredChoiceIds: [],
-      chosenChoiceIds: [],
-      direction: null,
-      uc00: {
-        ...scope,
-        dialogue: [...scope.dialogue!, { role: "assistant" as const, content: reply }].slice(-8),
-        liveContext: { entries, proposals: [] },
-      },
-    },
-    view: soulSessionViewSchema.parse({
-      ...view,
-      document: composeLiveExperience(view.document, reply, [], undefined, protocol, "toun-organage-forfar"),
-      decision: { ...view.decision, strategy: "connect", capabilities: [], status: "ready", mode: "live-conversation" },
-    }),
-  };
-}
-
 export async function composeLiveTurn(
   record: SoulRecord,
   selected?: EnquiryProposal,
@@ -103,9 +56,6 @@ export async function composeLiveTurn(
   const latest = userTurnIsNew(record.state, selected)
     ? record.state.input
     : undefined;
-  if (record.view.document.applicationId === "care-studio" && latest && isForfarVillageEnquiry(latest)) {
-    return composeForfarTurn(record);
-  }
   const searchEnabled = Boolean(process.env.SOUL_UC00_YOUTUBE_API_KEY);
   const selectedTask = selected?.task;
   const deadline = AbortSignal.timeout(58_000);

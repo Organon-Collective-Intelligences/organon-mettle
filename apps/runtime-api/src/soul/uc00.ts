@@ -152,6 +152,8 @@ async function modelTask(
   }
 }
 
+export type LiveModelFailure = "no-credentials" | "policy-blocked" | "rate-limited" | "provider-error" | "invalid-output" | "timed-out";
+
 export async function generateLiveJson<T>(
   schema: z.ZodType<T>,
   system: string,
@@ -159,20 +161,28 @@ export async function generateLiveJson<T>(
   signal: AbortSignal,
   maxTokens: number,
   onRequest?: () => void,
-  selection?: { route: keyof typeof routes; model: string; allowPaid?: boolean },
+  selection?: { route: keyof typeof routes; model: string; allowPaid?: boolean; onFailure?: (reason: LiveModelFailure) => void;
+    responseFormat?: { type: "json_schema"; json_schema: { name: string; strict: true; schema: Record<string, unknown> } } },
 ): Promise<{ value: T; model: string } | undefined> {
   const route = selection?.route ?? process.env.SOUL_UC00_MODEL_PROVIDER ?? "openrouter";
   const model = selection?.model ?? process.env.SOUL_UC00_MODEL ?? "openrouter/free";
-  if (!Object.hasOwn(routes, route)) return;
+  if (!Object.hasOwn(routes, route)) {
+    selection?.onFailure?.("policy-blocked");
+    return;
+  }
   const [url, keyName] = routes[route as keyof typeof routes];
   const key = process.env[keyName];
-  if (
-    !key ||
-    (route === "openrouter" && !selection?.allowPaid &&
-      model !== "openrouter/free" &&
-      !model.endsWith(":free"))
-  )
+  if (!key) {
+    selection?.onFailure?.("no-credentials");
     return;
+  }
+  if (route === "openrouter" && !selection?.allowPaid &&
+      model !== "openrouter/free" &&
+      !model.endsWith(":free")) {
+    selection?.onFailure?.("policy-blocked");
+    return;
+  }
+  let receivedBody = false;
   try {
     onRequest?.();
     const response = await fetch(url, {
@@ -190,7 +200,7 @@ export async function generateLiveJson<T>(
           { role: "user", content: JSON.stringify(input) },
         ],
         max_tokens: maxTokens,
-        response_format: { type: "json_object" },
+        response_format: selection?.responseFormat ?? { type: "json_object" },
         ...(route === "openrouter"
           ? {
               reasoning: { effort: "low", exclude: true },
@@ -203,7 +213,11 @@ export async function generateLiveJson<T>(
           : {}),
       }),
     });
-    if (!response.ok) return;
+    if (!response.ok) {
+      selection?.onFailure?.(response.status === 429 ? "rate-limited" : "provider-error");
+      return;
+    }
+    receivedBody = true;
     const data = z
       .object({
         model: z.string().min(1).max(160).optional(),
@@ -219,6 +233,7 @@ export async function generateLiveJson<T>(
       model: data.model ?? model,
     };
   } catch {
+    selection?.onFailure?.(signal.aborted ? "timed-out" : receivedBody ? "invalid-output" : "provider-error");
     return undefined;
   }
 }
