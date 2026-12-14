@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { scenarioSurfaceSchema } from "./scenario.ts";
 import { ageingFrameworkSchema } from "@organon/judgement-soul";
 import { ageingModelRouteSchema, emergentFrameworkSchema, judgementProtocolSchema, soulDepthSchema, soulDirectionSchema } from "@organon/judgement-soul/contracts";
 export {
@@ -31,6 +32,8 @@ export const experienceActionSchema = z.discriminatedUnion("kind", [
   z.strictObject({ ...actionBase, kind: z.literal("steer_village") }),
   z.strictObject({ ...actionBase, kind: z.literal("select_proposal") }),
   z.strictObject({ ...actionBase, kind: z.literal("select_pathway") }),
+  z.strictObject({ ...actionBase, kind: z.literal("calculate_scenario") }),
+  z.strictObject({ ...actionBase, kind: z.literal("share_scenario") }),
   z.strictObject({ ...actionBase, kind: z.literal("confirm_priority") }),
   z.strictObject({ ...actionBase, kind: z.literal("ask_to_stop") }),
   z.strictObject({ ...actionBase, kind: z.literal("change_direction") }),
@@ -47,6 +50,7 @@ export const villageActivitySchema = z.enum([
 export const villageFeedbackSchema = z.enum(["useful", "missed-question"]);
 export const experienceBlockSchema = z.discriminatedUnion("type", [
   z.strictObject({ id: short, type: z.literal("framework_explorer"), props: emergentFrameworkSchema }),
+  z.strictObject({ id: short, type: z.literal("scenario_explorer"), props: scenarioSurfaceSchema }),
   z.strictObject({
     id: short,
     type: z.literal("pathway_spectrum"),
@@ -212,6 +216,7 @@ export const experienceDocumentSchema = z
         const sections = new Set(framework?.sections.map(({ id }) => id));
         const actions = new Set(doc.allowedActions.filter(({ kind }) => kind === "select_pathway").map(({ id }) => id));
         if (frameworks.length !== 1 || doc.blocks.filter((item) => item.type === "pathway_spectrum").length !== 1 ||
+            doc.allowedActions.filter(({ kind }) => kind === "free_text").length !== 1 ||
             new Set(choices.map(({ actionId }) => actionId)).size !== choices.length ||
             actions.size !== choices.length || choices.some(({ actionId, sectionIds }) =>
               !actions.has(actionId) || new Set(sectionIds).size !== sectionIds.length || sectionIds.some((id) => !sections.has(id)))) {
@@ -286,6 +291,16 @@ export const experienceDocumentSchema = z
           code: "custom",
           message: "Choice blocks require matching allowed actions.",
         });
+    }
+    const surfaces = doc.blocks.filter((block) => block.type === "scenario_explorer");
+    const surface = surfaces[0]?.props;
+    const calculate = doc.allowedActions.filter(({ kind }) => kind === "calculate_scenario");
+    const share = doc.allowedActions.filter(({ kind }) => kind === "share_scenario");
+    if (surfaces.length > 1 || calculate.length !== surfaces.length ||
+        calculate[0]?.id !== surface?.calculateActionId ||
+        share.length !== (surface?.result ? 1 : 0) ||
+        share[0]?.id !== surface?.shareActionId) {
+      context.addIssue({ code: "custom", message: "Scenario controls require matching allowed actions." });
     }
     if (doc.allowedActions.some(({ kind }) => kind === "select_pathway") && !doc.blocks.some(({ type }) => type === "pathway_spectrum")) {
       context.addIssue({ code: "custom", message: "A pathway action must have a matching spectrum." });

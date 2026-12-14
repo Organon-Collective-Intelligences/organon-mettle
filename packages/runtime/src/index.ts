@@ -20,12 +20,13 @@ export interface CapabilityResult {
   uncertainty: string[];
   sources?: { title: string; url: string }[];
   suggestions?: string[];
+  surface?: "scenario-explorer";
 }
 export interface Capability {
   name: string;
   sideEffect: boolean;
   input: z.ZodType;
-  discovery?: { kind: "agent" | "tool"; description: string; acceptsDependencies?: boolean };
+  discovery?: { kind: "agent" | "tool"; description: string; companion?: string; acceptsDependencies?: boolean };
   execute(input: unknown, context: CapabilityContext): Promise<CapabilityResult>;
 }
 export class CapabilityRegistry {
@@ -45,6 +46,7 @@ export class CapabilityRegistry {
   catalogue() {
     return [...this.entries.values()].flatMap(({ name, sideEffect, input, discovery }) => discovery ? [{
       name, kind: discovery.kind, description: discovery.description, sideEffect,
+      ...(discovery.companion ? { companion: discovery.companion } : {}),
       acceptsDependencies: discovery.acceptsDependencies === true,
       inputSchema: z.toJSONSchema(input, { io: "input" }),
     }] : []);
@@ -110,6 +112,7 @@ export async function executeEnquiry<Plan extends RuntimeEnquiryPlan>(
     results: Annotation<CapabilityResult[]>,
   });
   const resultSchema = z.strictObject({
+    surface: z.literal("scenario-explorer").optional(),
     status: z.enum(["complete", "unavailable"]),
     text: z.string().min(1).max(4000),
     sourceRefs: z.array(z.string().min(1).max(160)).max(10),

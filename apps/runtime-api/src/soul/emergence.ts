@@ -6,6 +6,7 @@ import { runEmergence } from "@organon/judgement-soul/emergence";
 import type { EmergenceAdapter, FrameworkRequest } from "@organon/judgement-soul/emergence";
 import type { CapabilityResult } from "@organon/runtime";
 import type { SoulRecord } from "./service.ts";
+import { emergenceProfiles } from "./companions.ts";
 import { generateLiveJson } from "./uc00.ts";
 
 export type EmergenceSession = { dialogue: NonNullable<FrameworkRequest["dialogue"]> };
@@ -51,7 +52,7 @@ export function renderEmergentTurn(
 
 export async function generateEmergentTurn(record: SoulRecord, enquiry: string, adapter: EmergenceAdapter, signal?: AbortSignal) {
   const result = await runEmergence({
-    purpose: "Help the person explore receiving and giving care, living well, and learning to provide care.",
+    ...emergenceProfiles[record.view.document.applicationId],
     enquiry, dialogue: record.state.emergence?.dialogue,
   }, adapter, { signal, limits: { maxCostMicros: 360_000 } });
   return result.status === "released"
@@ -64,6 +65,7 @@ export async function generateEmergentTurn(record: SoulRecord, enquiry: string, 
 export function renderCapabilityResults(record: SoulRecord, enquiry: string, entries: readonly { capability: string; result: CapabilityResult }[]) {
   const complete = entries.some(({ result }) => result.status === "complete");
   return renderEmergentTurn(record, enquiry, {
+    ...(entries.some(({ result }) => result.status === "complete" && result.surface === "scenario-explorer") ? { scenario: {} } : {}),
     reply: complete ? "Here are the results for that enquiry." : "The available capability couldn’t complete that enquiry.",
     results: entries.map(({ result }) => result),
   }, complete ? "complete" : "unavailable", entries.map(({ capability }) => capability));

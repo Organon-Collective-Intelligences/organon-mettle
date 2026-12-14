@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { soulDepthSchema, soulDirectionSchema } from "@organon/experience-contracts";
+import { scenarioInputSchema, soulDepthSchema, soulDirectionSchema } from "@organon/experience-contracts";
 import { randomUUID, createHash } from "node:crypto";
 import {
   observe,
@@ -19,7 +19,7 @@ import {
 } from "@organon/judgement-soul";
 import type { SoulState } from "@organon/judgement-soul";
 import type { EmergenceAdapter } from "@organon/judgement-soul/emergence";
-import { composeExperience, composeLiveExperience, composeVillageExperience } from "@organon/experience-composer";
+import { composeEmergentExperience, composeExperience, composeLiveExperience, composeVillageExperience } from "@organon/experience-composer";
 import { createReferenceCapabilities, executeEnquiry } from "@organon/runtime";
 import { runCapabilityAction } from "@organon/runtime/discovery";
 import type { CapabilityActionOptions, CapabilityDiscoveryModel } from "@organon/runtime/discovery";
@@ -38,6 +38,9 @@ import { composeAgeingTurn, restyleAgeingReply, type AgeingDependencies, type Ag
 import { generateEmergentTurn, liveEmergenceAdapter, renderCapabilityResults, renderEmergentTurn } from "./emergence.ts";
 import type { EmergenceSession } from "./emergence.ts";
 
+import { rainwaterVolume } from "./rainwater.ts";
+import { calculateScenario, describeScenario, scenarioCapabilities } from "./scenario.ts";
+
 export class SoulError extends Error {
   statusCode: number;
   code: string;
@@ -53,6 +56,10 @@ export interface SoulRecord {
   state: SoulState & { emergence?: EmergenceSession };
   view: SoulSessionView;
 }
+export function usesEmergencePreview(live: true | undefined, loop?: "village-v1" | "ageing-v1") {
+  return process.env.SOUL_EMERGENCE_PREVIEW === "1" && live === true && !loop;
+}
+
 export function usesCareConversation(
   app: SoulSessionView["document"]["applicationId"],
   live: true | undefined,
@@ -67,6 +74,9 @@ export function continuesCareConversation(record: SoulRecord, event: ExperienceE
     record.view.document.allowedActions.some(({ id, kind }) => id === event.actionId && kind === "free_text");
 }
 const registry = registerUc00(createReferenceCapabilities()).register(linkExtraction);
+// Public preview grants are host-owned and apply across companions.
+const sharedPreviewCapabilities = [linkExtraction, rainwaterVolume, ...scenarioCapabilities];
+for (const capability of [rainwaterVolume, ...scenarioCapabilities]) registry.register(capability);
 export const listSoulCapabilities = () => registry.names();
 
 const discoverWithMistral: CapabilityDiscoveryModel = async (_stage, prompt, input, signal) => {
@@ -303,7 +313,7 @@ export async function startRecord(
   emergence: EmergenceAdapter = liveEmergenceAdapter,
 ): Promise<SoulRecord> {
   const id = randomUUID();
-  const useEmergence = process.env.SOUL_EMERGENCE_PREVIEW === "1" && applicationId === "care-studio" && liveConversation && !judgementLoop;
+  const useEmergence = usesEmergencePreview(liveConversation, judgementLoop);
   const useAgeing = !useEmergence && usesCareConversation(applicationId, liveConversation, judgementLoop) &&
     Boolean(ageing || judgementLoop === "ageing-v1");
   const villageEnquiry = !useAgeing && judgementLoop === "village-v1" && applicationId === "care-studio" && !suggestCarePractice(input)
@@ -387,6 +397,33 @@ export async function advanceRecord(
       next.state.emergence = history;
       return generateEmergentTurn(next, updated.input, emergence, signal);
     }
+    const scenario = doc.blocks.find((block) => block.type === "scenario_explorer")?.props;
+    if (action.kind === "calculate_scenario" && scenario?.calculateActionId === action.id) {
+      const parsed = scenarioInputSchema.safeParse(event.payload);
+      if (!parsed.success) throw new SoulError("INVALID_SCENARIO", "Enter valid fictional figures and agree to calculate the comparison.");
+      const result = calculateScenario(parsed.data);
+      return { state: next.state, view: soulSessionViewSchema.parse({
+        ...next.view,
+        document: composeEmergentExperience(next.view.document, {
+          reply: "Compare the two paths below. You can revise the figures or bring the result into the conversation.",
+          scenario: { result },
+        }),
+        decision: { ...next.view.decision, status: "complete" },
+      }) };
+    }
+    if (action.kind === "share_scenario" && scenario?.shareActionId === action.id && scenario.result) {
+      z.strictObject({}).parse(event.payload);
+      const enquiry = "What does this fictional comparison change about the options I can explore? " + describeScenario(scenario.result);
+      const reviewed = await generateEmergentTurn(next, enquiry, emergence, signal);
+      if (reviewed.view.decision.status === "ready") return reviewed;
+      return { state: record.state, view: soulSessionViewSchema.parse({
+        ...next.view,
+        document: composeEmergentExperience(next.view.document, {
+          reply: "The companion couldn’t prepare a reviewed reply about this result. Your comparison is still here, and you can try discussing it again.",
+          scenario: { result: scenario.result },
+        }),
+      }) };
+    }
     if (action.kind === "select_pathway") {
       z.strictObject({}).parse(event.payload);
       const framework = doc.blocks.find((item) => item.type === "framework_explorer")?.props;
@@ -404,16 +441,24 @@ export async function advanceRecord(
           pathways: choices.map(({ label, enquiry, sectionIds }) => ({ label, enquiry, sectionIds })),
         } },
         context: { actorId: owner, tenantId: `personal:${owner}`, applicationId: doc.applicationId, runId: event.eventId,
-          grants: ["links.extract"], timeoutMs: 12_000, signal },
+          grants: sharedPreviewCapabilities.map(({ name }) => name), timeoutMs: 12_000, signal },
         model: discovery,
+      }).catch((error: unknown) => {
+        if (error instanceof z.ZodError) {
+          throw new SoulError("INVALID_DISCOVERY", "The companion couldn’t prepare that option. Please try again.", 502);
+        }
+        throw error;
       });
       if (outcome.status === "executed") return renderCapabilityResults(next, enquiry, outcome.results);
       if (outcome.status === "blocked") {
-        const issue = outcome.issues[0]!;
-        const message = issue.status === "missing" ? `No matching capability is available for this requirement: ${issue.requirement}`
+        const messages = new Set(outcome.issues.map((issue) => issue.status === "missing"
+          ? `No matching capability is available for this requirement: ${issue.requirement}`
           : issue.status === "needs-input" ? issue.detail ?? "More information is needed for this option."
-            : "This option requires access or approval that is unavailable in this conversation.";
-        return renderEmergentTurn(next, enquiry, { reply: message }, "unavailable");
+            : "This option requires access or approval that is unavailable in this conversation."));
+        return renderEmergentTurn(next, enquiry, {
+          reply: "I couldn’t complete that enquiry.",
+          results: [...messages].map((text) => ({ status: "unavailable", text, sourceRefs: [], uncertainty: [] })),
+        }, "unavailable");
       }
       return generateEmergentTurn(next, enquiry, emergence, signal);
     }

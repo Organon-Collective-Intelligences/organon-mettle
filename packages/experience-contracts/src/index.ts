@@ -416,3 +416,5 @@ export const standardSettings: SettingsContent = {
 export * from "./learning.ts";
 
 export * from "./soul.ts";
+
+export * from "./scenario.ts";

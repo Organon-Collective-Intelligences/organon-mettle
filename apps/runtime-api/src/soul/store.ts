@@ -5,7 +5,7 @@ import type {
   SoulSessionView,
 } from "@organon/experience-contracts";
 import { soulSessionViewSchema, villageFeedbackSchema } from "@organon/experience-contracts";
-import { startRecord, advanceRecord, digest, SoulError, usesCareConversation, continuesCareConversation } from "./service.ts";
+import { startRecord, advanceRecord, digest, SoulError, usesCareConversation, usesEmergencePreview, continuesCareConversation } from "./service.ts";
 import type { SoulRecord } from "./service.ts";
 import { researchWithDb } from "../care-research/research.ts";
 import type { Research } from "../care-research/research.ts";
@@ -265,7 +265,7 @@ export function createSoulStore(
         ...(modelRoute ? { modelRoute } : {}),
       });
       const context = { actor: owner };
-      if (usesCareConversation(app, liveConversation, judgementLoop)) {
+      if (usesEmergencePreview(liveConversation, judgementLoop) || usesCareConversation(app, liveConversation, judgementLoop)) {
         const key = `start:${requestId}`;
         return once(`${owner}:${key}`, hash, undefined, async (signal) => {
           const prepared = await transaction(context, async (db) => {

@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { experienceDocumentSchema } from "@organon/experience-contracts";
+import type { scenarioResultSchema } from "@organon/experience-contracts";
+import type { z } from "zod";
 import type {
   ExperienceDocument,
   ExperienceAction,
@@ -25,6 +27,7 @@ export const componentManifest = {
     "source_results",
     "framework_explorer",
     "pathway_spectrum",
+    "scenario_explorer",
   ],
   accessibility: { keyboard: true, reducedMotion: true, textAlternative: true },
 } as const;
@@ -224,11 +227,15 @@ export function composeExperience(
 export function composeEmergentExperience(
   previous: ExperienceDocument,
   outcome: { framework: EmergentFramework; judgement: EmergentJudgement } |
-    { reply: string; results?: readonly CapabilityResult[]; stopped?: boolean },
+    { reply: string; results?: readonly CapabilityResult[]; stopped?: boolean; scenario?: { result?: z.infer<typeof scenarioResultSchema> } },
 ): ExperienceDocument {
   const judgement = "judgement" in outcome ? emergentJudgementSchema.parse(outcome.judgement) : undefined;
   const choices = (judgement?.pathways ?? []).map((pathway) => ({ ...pathway, actionId: randomUUID() }));
   const reply = "reply" in outcome ? outcome.reply : judgement!.reply;
+  const scenario = "scenario" in outcome ? outcome.scenario : undefined;
+  const surface = scenario && { calculateActionId: randomUUID(),
+    ...(scenario.result ? { result: scenario.result, shareActionId: randomUUID() } : {}),
+  };
   return experienceDocumentSchema.parse({
     ...previous,
     blocks: [
@@ -240,8 +247,11 @@ export function composeEmergentExperience(
         ...(result.sources?.length ? [{ id: `sources-${index}`, type: "source_results",
           props: { kind: "evidence", text: "Sources for this result", sources: result.sources } }] : []),
       ]) : []),
+      ...(surface ? [{ id: "scenario", type: "scenario_explorer", props: surface }] : []),
     ],
     allowedActions: [
+      ...(surface ? [{ id: surface.calculateActionId, kind: "calculate_scenario" }] : []),
+      ...(surface?.shareActionId ? [{ id: surface.shareActionId, kind: "share_scenario" }] : []),
       ...choices.map(({ actionId }) => ({ id: actionId, kind: "select_pathway" })),
       ...("stopped" in outcome && outcome.stopped ? [] : [
         { id: randomUUID(), kind: "free_text" }, { id: randomUUID(), kind: "ask_to_stop" },
